@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -755,6 +756,89 @@ func TestFlushAvailableRetainsFailedBatchAndRetries(t *testing.T) {
 	}
 	if stats := client.Snapshot(); stats.FailedBatches != 1 || stats.Published != 2 || stats.Accepted != 2 {
 		t.Fatalf("unexpected stats after retry flush: %+v", stats)
+	}
+}
+
+func TestRoutingHTTPStatusSettlesBatchByErrorEnvelope(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusMisdirectedRequest} {
+		for _, tc := range []struct {
+			name string
+			body string
+			code string
+		}{
+			{name: "empty"},
+			{name: "html", body: "<html>Origin unavailable</html>"},
+			{name: "other_json", body: `{"message":"Origin unavailable"}`},
+			{name: "typed", body: `{"error":{"code":"app_not_found"}}`, code: "app_not_found"},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", status, tc.name), func(t *testing.T) {
+				var attempts atomic.Int64
+				bodies := make(chan []byte, 2)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Errorf("read event batch: %v", err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					select {
+					case bodies <- body:
+					default:
+						t.Error("unexpected event batch attempt")
+					}
+					if attempts.Add(1) == 1 {
+						w.WriteHeader(status)
+						fmt.Fprint(w, tc.body)
+						return
+					}
+					w.WriteHeader(http.StatusAccepted)
+					fmt.Fprint(w, `{"accepted":1,"rejected":0,"duplicates":0}`)
+				}))
+				defer server.Close()
+				cfg := Config{
+					IngestURL: server.URL, WorkspaceKey: "workspace-test", AppKey: "app-test",
+					EnvironmentKey: "develop", Source: SourceBackend, BatchSize: 1,
+					HTTPTimeout: time.Second, DisableRequestCompression: true,
+				}
+				client := &Client{cfg: cfg, clock: realClock{}, queue: newBoundedQueue(1), transport: newHTTPTransport(cfg)}
+				const eventID = "e233aa9a-3f05-5e63-8f69-0e75fcbb3aed"
+				if !client.queue.enqueue(Event{ID: eventID, Name: "origin_retry"}) {
+					t.Fatal("enqueue failed")
+				}
+				var consentEpoch uint64
+				backoffAttempt := 0
+				batch, err := client.flushAvailable(context.Background(), nil, &consentEpoch, &backoffAttempt)
+				var statusErr *HTTPStatusError
+				if !errors.As(err, &statusErr) || statusErr.StatusCode != status || statusErr.ErrorCode != tc.code {
+					t.Fatalf("want status %d and error code %q, got %v", status, tc.code, err)
+				}
+				if got := attempts.Load(); got != 1 {
+					t.Fatalf("want one initial attempt, got %d", got)
+				}
+				if tc.code != "" {
+					if len(batch) != 0 || client.Snapshot().Dropped != 1 || consentDeliveryRetryable(err) {
+						t.Fatalf("typed refusal was not dropped: batch=%+v stats=%+v", batch, client.Snapshot())
+					}
+					return
+				}
+				if len(batch) != 1 || batch[0].ID != eventID || !consentDeliveryRetryable(err) {
+					t.Fatalf("routing failure was not retained for retry: batch=%+v stats=%+v", batch, client.Snapshot())
+				}
+				batch, err = client.flushAvailable(context.Background(), batch, &consentEpoch, &backoffAttempt)
+				if err != nil || len(batch) != 0 || attempts.Load() != 2 || client.Snapshot().Accepted != 1 {
+					t.Fatalf("retry did not deliver: err=%v batch=%+v attempts=%d stats=%+v", err, batch, attempts.Load(), client.Snapshot())
+				}
+				first, second := <-bodies, <-bodies
+				var request struct {
+					Events []struct {
+						ID string `json:"event_id"`
+					} `json:"events"`
+				}
+				if string(first) != string(second) || json.Unmarshal(second, &request) != nil || len(request.Events) != 1 || request.Events[0].ID != eventID {
+					t.Fatalf("retry changed the event payload: first=%s retry=%s", first, second)
+				}
+			})
+		}
 	}
 }
 

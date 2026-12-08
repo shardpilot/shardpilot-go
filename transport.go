@@ -157,7 +157,9 @@ func (e *HTTPStatusError) Error() string {
 }
 
 func (e *HTTPStatusError) Retryable() bool {
-	return e.StatusCode == http.StatusRequestTimeout || e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
+	return e.StatusCode == http.StatusRequestTimeout ||
+		e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500 ||
+		(e.ErrorCode == "" && (e.StatusCode == http.StatusNotFound || e.StatusCode == http.StatusMisdirectedRequest))
 }
 
 type EncodeError struct {

@@ -2029,8 +2029,8 @@ func consentReceiptWire(receipt consentReceipt) consentRequest {
 }
 
 // consentDeliveryRetryable classifies a receipt delivery failure: transport
-// errors (no response), 429, and any 5xx retry with the receipt kept at the
-// head; every other outcome is terminal — including 401, because this
+// errors (no response) and retryable HTTP errors keep the receipt at the head.
+// Other outcomes are terminal, including 401, because this
 // client's bearer is static for its lifetime (no re-mint seam), matching
 // the engine SDKs' static-credential rule.
 func consentDeliveryRetryable(err error) bool {
