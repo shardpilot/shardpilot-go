@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Retry event batches and queued consent receipts after HTTP `404` or `421`
+  when the response has no ShardPilot error code. The original event IDs and
+  existing retry limits still apply. A typed `404` or `421` remains terminal.
+
 ## v0.12.0 — 2026-11-22 — named-purpose consent
 
 ### Added
