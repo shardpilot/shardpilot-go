@@ -94,13 +94,27 @@ func TestConsentFloorGrantRefusedWhenOutboxFullOfDenials(t *testing.T) {
 				t.Fatalf("ConsentOutboxEvicted after overflow denial = %d, want 1", got)
 			}
 
-			// Once retained denials drain, grants open normally.
+			// Once retained denials drain, grants open normally. Clear deferral
+			// across any in-flight failing dispatch until the outbox is empty.
 			capture.setFailConsent(false)
-			client.consentOutbox.mu.Lock()
-			client.consentOutbox.deferUntil = time.Time{}
-			client.consentOutbox.mu.Unlock()
-			if err := client.Flush(t.Context()); err != nil {
-				t.Fatalf("Flush after server recovery: %v", err)
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				client.consentOutbox.mu.Lock()
+				client.consentOutbox.deferUntil = time.Time{}
+				client.consentOutbox.mu.Unlock()
+				if err := client.Flush(t.Context()); err != nil {
+					t.Fatalf("Flush after server recovery: %v", err)
+				}
+				client.consentOutbox.mu.Lock()
+				remaining := len(client.consentOutbox.receipts)
+				client.consentOutbox.mu.Unlock()
+				if remaining == 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("outbox still holds %d receipts after recovery flush", remaining)
+				}
+				time.Sleep(10 * time.Millisecond)
 			}
 			if _, err := client.SetConsent(true); err != nil {
 				t.Fatalf("SetConsent(true) after drain: %v", err)
