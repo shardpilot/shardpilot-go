@@ -378,6 +378,14 @@ func (c *Client) applyConsentDecision(decision ConsentDecision, notices ...Conse
 			finish()
 			return ConsentResult{}, ErrSpoolPurgeFailed
 		}
+		// Never trade a retained denial receipt for a new grant: when the
+		// floor outbox is at capacity with denials and holds no pure grant to
+		// evict, refuse the grant fail-closed before changing live state.
+		if c.consentFloorEnabled() && actor.identifier != "" && !invalidActor && !c.consentOutbox.canAcceptGrant() {
+			c.stats.setLastConsentError("consent_outbox_full")
+			finish()
+			return ConsentResult{}, ErrConsentOutboxFull
+		}
 		c.lifecycleMu.Lock()
 		// A newer denial may already have taken effect while this ticket
 		// waited. Preserve it; its durable half follows this one in order.

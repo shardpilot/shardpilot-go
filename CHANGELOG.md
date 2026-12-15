@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changed
+
+- Under `Config.ConsentFloor`, the 32-receipt consent outbox now uses
+  denial-preferring capacity eviction: pure grant receipts evict oldest-first
+  before any retained denial, denials evict oldest-first only when denials fill
+  the cap, and `SetConsent(true)` / `SetConsentDecision(ConsentDecisionGranted)`
+  refuses fail-closed with `ErrConsentOutboxFull` (`consent_outbox_full`)
+  without changing live consent state while retained denials occupy every slot.
+
 ### Fixed
 
 - Retry event batches and queued consent receipts after HTTP `404` or `421`

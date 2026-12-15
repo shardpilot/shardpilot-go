@@ -25,8 +25,10 @@ import (
 // server de-duplicates re-sends on idempotency_key, so an ack lost to a
 // crash re-sends harmlessly at the next launch.
 //
-// Bounds: 32 receipts, FIFO, evicting OLDEST first on save — the newest
-// decisions are the operative ones — and deliberately no TTL: an
+// Bounds: 32 receipts, denial-preferring cap eviction — pure grants evict
+// oldest-first before any denial, denials evict oldest-first only when every
+// retained entry is a denial, and new grants refuse with ErrConsentOutboxFull
+// while denials fill the cap — with deliberately no TTL: an
 // undelivered receipt retries until acknowledged. A FAILED durable write
 // never evicts and never partially succeeds: the save fails whole, the
 // in-memory mirror stays authoritative, and the write is owed (retried at
@@ -673,10 +675,23 @@ func (o *consentOutbox) preserveEvidence() {
 	o.mu.Unlock()
 }
 
-func (o *consentOutbox) saveLocked(carriesFreshDecision bool) error {
-	// ownScope reports whether an entry belongs to the scope this process
-	// speaks for. Used when a fresh decision supersedes an unusable trail:
-	// it may replace its own history and nobody else's.
+// consentOutboxCapEvictIndex selects which entry to drop when the merged
+// outbox exceeds maxConsentOutboxEntries: pure grants evict oldest-first
+// before any denial; index 0 (oldest denial) is selected only when every
+// entry is a denial.
+func consentOutboxCapEvictIndex(entries []consentReceipt) int {
+	for i, entry := range entries {
+		if entry.analyticsGranted() {
+			return i
+		}
+	}
+	return 0
+}
+
+// mergeEntriesLocked combines the current on-disk outbox view with this
+// process's own in-memory receipts without mutating outbox state. Must be
+// called with mu held.
+func (o *consentOutbox) mergeEntriesLocked(carriesFreshDecision bool) ([]consentReceipt, consentOutboxRead) {
 	// ownScope reports whether an entry is one THIS process speaks for. It
 	// asks ownKeys, not the mirror: the mirror also holds FOREIGN entries
 	// (load retains them so a sibling's undelivered receipts are not
@@ -700,28 +715,6 @@ func (o *consentOutbox) saveLocked(carriesFreshDecision bool) error {
 			}
 		}
 		diskReceipts = kept
-	}
-	if carriesFreshDecision {
-		// A FRESH explicit decision supersedes the unknown trail outright:
-		// it is newer than anything the unreadable bytes could have held. It
-		// clears EVERY piece of the uncertainty, not one of them — the read
-		// verdict, the startup verdict, and the evidence hold. Clearing a
-		// subset is how the documented recovery stopped working twice: the
-		// receipt the host just recorded to resolve the uncertainty was
-		// still held by whichever flag had been left set.
-		o.lastRead = consentOutboxReadParsed
-		o.grantsUnprovable = false
-		o.preserveUnusable = false
-	}
-	if o.durable() && o.preserveUnusable && diskRead == consentOutboxReadUnusable {
-		// Sanitizing this view into a clean record would erase the only
-		// remaining evidence that a persisted grant is unprovable, and the
-		// mark that would have replaced that evidence is either unwritable
-		// or has nowhere to live. The mirror stays authoritative, the write
-		// stays owed. A fresh decision never reaches here — it cleared the
-		// hold above.
-		o.dirty = true
-		return errConsentEvidenceHeld
 	}
 	seen := make(map[string]struct{}, len(o.receipts))
 	merged := make([]consentReceipt, 0, len(o.receipts))
@@ -753,10 +746,55 @@ func (o *consentOutbox) saveLocked(carriesFreshDecision bool) error {
 		seen[sanitized.IdempotencyKey] = struct{}{}
 		merged = append(merged, sanitized)
 	}
+	return merged, diskRead
+}
+
+// canAcceptGrant reports whether appending a new grant receipt can succeed
+// without evicting a retained denial or the grant itself.
+func (o *consentOutbox) canAcceptGrant() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	merged, _ := o.mergeEntriesLocked(true)
+	if len(merged) < maxConsentOutboxEntries {
+		return true
+	}
+	for _, entry := range merged {
+		if entry.analyticsGranted() {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *consentOutbox) saveLocked(carriesFreshDecision bool) error {
+	merged, diskRead := o.mergeEntriesLocked(carriesFreshDecision)
+	if carriesFreshDecision {
+		// A FRESH explicit decision supersedes the unknown trail outright:
+		// it is newer than anything the unreadable bytes could have held. It
+		// clears EVERY piece of the uncertainty, not one of them — the read
+		// verdict, the startup verdict, and the evidence hold. Clearing a
+		// subset is how the documented recovery stopped working twice: the
+		// receipt the host just recorded to resolve the uncertainty was
+		// still held by whichever flag had been left set.
+		o.lastRead = consentOutboxReadParsed
+		o.grantsUnprovable = false
+		o.preserveUnusable = false
+	}
+	if o.durable() && o.preserveUnusable && diskRead == consentOutboxReadUnusable {
+		// Sanitizing this view into a clean record would erase the only
+		// remaining evidence that a persisted grant is unprovable, and the
+		// mark that would have replaced that evidence is either unwritable
+		// or has nowhere to live. The mirror stays authoritative, the write
+		// stays owed. A fresh decision never reaches here — it cleared the
+		// hold above.
+		o.dirty = true
+		return errConsentEvidenceHeld
+	}
 	var evictKeys []string
 	for len(merged) > maxConsentOutboxEntries {
-		evictKeys = append(evictKeys, merged[0].IdempotencyKey)
-		merged = merged[1:]
+		idx := consentOutboxCapEvictIndex(merged)
+		evictKeys = append(evictKeys, merged[idx].IdempotencyKey)
+		merged = append(merged[:idx], merged[idx+1:]...)
 	}
 	settleEvictions := func() {
 		for _, key := range evictKeys {
@@ -1898,6 +1936,10 @@ func (c *Client) retryOwedConsentMint() {
 	defer c.consentRecordApplyMu.Unlock()
 	owed := c.consentMintOwedSnapshot()
 	if owed == nil {
+		return
+	}
+	if owed.analyticsGranted && !c.consentOutbox.canAcceptGrant() {
+		c.stats.setLastConsentError("consent_outbox_full")
 		return
 	}
 	receipt, minted, err := c.mintConsentReceipt(owed.analyticsGranted, owed.reason, owed.decidedAt, owed.notice)
