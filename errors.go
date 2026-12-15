@@ -67,6 +67,11 @@ var (
 	// anyway.
 	ErrConsentPending = errors.New("shardpilot consent receipts are pending durable delivery")
 
+	// ErrConsentOutboxFull refuses a grant under the consent floor when the
+	// receipt outbox is at capacity with retained denials and holds no pure
+	// grant to evict. Live consent state is unchanged until a denial drains.
+	ErrConsentOutboxFull = errors.New("consent_outbox_full: shardpilot consent outbox is full of retained denials")
+
 	// ErrInvalidConsentDecision is returned by SetConsentDecision for a
 	// decision value that is not ConsentDecisionGranted,
 	// ConsentDecisionDenied, or ConsentDecisionDeniedForcedMinor.
