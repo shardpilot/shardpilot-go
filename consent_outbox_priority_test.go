@@ -3,6 +3,7 @@ package shardpilot
 import (
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -193,5 +194,50 @@ func TestConsentFloorOwedGrantMintHoldsWhenOutboxFullOfDenials(t *testing.T) {
 	}
 	if got := client.Snapshot().ConsentOutboxEvicted; got != 0 {
 		t.Fatalf("ConsentOutboxEvicted = %d, want 0", got)
+	}
+}
+
+func TestConsentOutboxRefusesGrantWhenUntrimmedMirrorHasFullDenials(t *testing.T) {
+	server, capture := newConsentKindServer(t)
+	capture.setFailConsent(true)
+	cfg := consentKindConfig(server.URL, SourceBackend, kindSceneUser, kindSceneAnon, true, t.TempDir())
+	client, err := NewClient(cfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = closeConsentKindClient(t, client) }()
+
+	if _, err := client.SetConsent(true); err != nil {
+		t.Fatalf("initial SetConsent(true): %v", err)
+	}
+
+	// Inject transient persistence failures so the untrimmed in-memory mirror
+	// retains the older grant alongside 32 denials.
+	client.consentOutbox.mu.Lock()
+	client.consentOutbox.renameFn = func(oldpath, newpath string) error {
+		return os.ErrPermission
+	}
+	client.consentOutbox.mu.Unlock()
+
+	for i := 0; i < maxConsentOutboxEntries; i++ {
+		if _, err := client.SetConsent(false); err != nil {
+			t.Fatalf("SetConsent(false) #%d during rename outage: %v", i, err)
+		}
+	}
+
+	// Persistence recovers; all 32 cap slots are already occupied by retained
+	// denials, so admitting a new grant would evict it on trim and must fail.
+	client.consentOutbox.mu.Lock()
+	client.consentOutbox.renameFn = os.Rename
+	client.consentOutbox.mu.Unlock()
+
+	if _, err := client.SetConsent(true); !errors.Is(err, ErrConsentOutboxFull) {
+		t.Fatalf("SetConsent(true) error = %v, want ErrConsentOutboxFull", err)
+	}
+	if got := client.ConsentState(); got != ConsentDenied {
+		t.Fatalf("ConsentState() = %q, want denied", got)
+	}
+	if got := client.Snapshot().LastConsentError; got != "consent_outbox_full" {
+		t.Fatalf("LastConsentError = %q, want consent_outbox_full", got)
 	}
 }

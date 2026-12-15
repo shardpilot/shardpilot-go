@@ -755,15 +755,16 @@ func (o *consentOutbox) canAcceptGrant() bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	merged, _ := o.mergeEntriesLocked(true)
-	if len(merged) < maxConsentOutboxEntries {
-		return true
-	}
+	denials := 0
 	for _, entry := range merged {
-		if entry.analyticsGranted() {
-			return true
+		if !entry.analyticsGranted() {
+			denials++
+			if denials >= maxConsentOutboxEntries {
+				return false
+			}
 		}
 	}
-	return false
+	return true
 }
 
 func (o *consentOutbox) saveLocked(carriesFreshDecision bool) error {
