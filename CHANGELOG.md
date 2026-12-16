@@ -6,7 +6,7 @@
 
 - A backend can forward a categorical observation with `FeedbackSender.Send`
   when its feedback endpoint and dedicated service key are enabled.
-  See [Forward feedback from a trusted backend](docs/feedback.md).
+  See [Forward feedback from a trusted backend](./docs/feedback.md).
 
 ### Changed
 
