@@ -1053,8 +1053,10 @@ func sanitizeExperimentEntries(entries map[string]expEntry) map[string]expEntry 
 // OUTSIDE mu (lock order: emitMu → lifecycleMu → mu; nothing takes mu and
 // then a client lock).
 type experimentsState struct {
-	mu     sync.Mutex
-	emitMu sync.Mutex
+	wake       chan struct{}
+	pruneRetry bool
+	mu         sync.Mutex
+	emitMu     sync.Mutex
 
 	workspaceID string
 	appKey      string
@@ -1251,7 +1253,7 @@ type experimentsState struct {
 	// append. Same locking contract as captureOwedDropFn.
 	captureRetryFn func(entries []spoolEntry) bool
 
-	// laneParkedForTests suspends the background lane's automatic ticks so
+	// laneParkedForTests suspends automatic work so
 	// tests can drive tick() deterministically. Never set in production.
 	laneParkedForTests bool
 
@@ -1531,6 +1533,7 @@ func newExperimentsState(cfg Config) *experimentsState {
 		chmod = os.Chmod
 	}
 	return &experimentsState{
+		wake:            make(chan struct{}, 1),
 		workspaceID:     cfg.WorkspaceKey,
 		appKey:          cfg.AppKey,
 		envKey:          cfg.EnvironmentKey,
@@ -3241,6 +3244,7 @@ func (e *experimentsState) appendOwedLocked(experimentKey string, record *expOwe
 		e.owedExposureOverflow++
 	}
 	e.pendingExposure[experimentKey] = list
+	e.signalWork()
 	if e.persistApplicationFn != nil {
 		e.persistApplicationFn(experimentKey, record)
 	}
@@ -3818,6 +3822,9 @@ func (c *Client) fetchExperimentAssignment(ctx context.Context, experimentKey st
 	var callAuthEpoch uint64
 	hostCall := !isRevalidation && presetAttributes == nil
 	if hostCall {
+		// Recompute after settlement, including release of a declaration
+		// and any changed cadence, retry or persistence obligation.
+		defer e.signalWork()
 		// Before any consent gate: a non-adult declaration made while the
 		// plane refuses still withdraws when its fetch ends, or a later
 		// re-grant would serve the assignment the host has declared the
@@ -4400,7 +4407,7 @@ func (c *Client) experimentJitter() func() float64 {
 
 // ── the cycle (background lane) ─────────────────────────────────────────────
 
-// experimentCycle is one lane cycle, driven every second by the background
+// experimentCycle is one pass, driven by the background
 // goroutine (and directly by tests): owed durable writes retry FIRST and
 // regardless of consent (local disk housekeeping — a kill drop decided
 // under grant must land durably even if consent flipped meanwhile); then,
@@ -4421,6 +4428,7 @@ func (c *Client) experimentCycle(ctx context.Context) {
 		e.mu.Unlock()
 		return
 	}
+	e.pruneRetry = false
 	overflowed := e.drainOwedExposureOverflowLocked()
 	e.mu.Unlock()
 	if overflowed > 0 {
@@ -4537,35 +4545,6 @@ func (c *Client) revalidateDueExperiments(ctx context.Context) {
 			continue
 		}
 		_, _ = c.fetchExperimentAssignment(ctx, key, nil, true, refetchAttributes, conflictRefetch)
-	}
-}
-
-// runExperimentsLane is the background lane goroutine, started only when
-// the consumer is enabled: a one-second heartbeat driving experimentCycle
-// until the client stops. The cadence state (not the heartbeat) decides
-// when network work happens.
-func (c *Client) runExperimentsLane() {
-	defer close(c.expLaneDone)
-	// The lane's network work runs under expLaneCtx, which Close cancels
-	// before anything else it does in the plane: an in-flight revalidation
-	// GET or apply request is abandoned instead of waited out (the lane
-	// never blocks Close).
-	laneCtx := c.expLaneCtx
-	defer c.expLaneCancel()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-c.stop:
-			return
-		case <-ticker.C:
-			c.exp.mu.Lock()
-			parked := c.exp.laneParkedForTests
-			c.exp.mu.Unlock()
-			if !parked {
-				c.experimentCycle(laneCtx)
-			}
-		}
 	}
 }
 

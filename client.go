@@ -1588,7 +1588,10 @@ func (c *Client) publishExpPipelineLow(batch []Event) {
 			low = seq
 		}
 	}
-	c.expPipelineLow.Store(low)
+	// A delivered or discarded fact may release retained history.
+	if c.expPipelineLow.Swap(low) != low && low > 1 {
+		c.exp.signalWork()
+	}
 }
 
 // drainQueueAdmitted is admitReceivedEvent's bulk form for the flush path.

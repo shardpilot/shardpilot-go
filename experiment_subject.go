@@ -227,6 +227,7 @@ func (s *ExperimentSubject) SetConsent(consent ExperimentSubjectConsent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.consent = consent
+	s.c.exp.signalWork()
 	s.consentSeq++
 	if consent != ExperimentSubjectConsentGranted {
 		s.countDrops(expDropConsentWithdrawn, s.withdrawAllLocked())
@@ -347,6 +348,7 @@ func (s *ExperimentSubject) Fetch(ctx context.Context, experimentKey string, att
 		return ExperimentAssignmentResult{}, ErrClosed
 	}
 	dispatchConsentEpoch := c.consentEpoch.Load()
+	defer c.exp.signalWork()
 	c.trackWG.Add(1)
 	defer c.trackWG.Done()
 	c.lifecycleMu.Unlock()
@@ -796,6 +798,7 @@ func (s *ExperimentSubject) appendOwedLocked(record *expSubjectOwed) {
 		}
 	}
 	s.owed = append(s.owed, record)
+	s.c.exp.signalWork()
 }
 
 // Close ends the handle: later calls refuse with ErrClosed. Applications
@@ -817,6 +820,7 @@ func (s *ExperimentSubject) Close(ctx context.Context) error {
 	s.c.expSubjectsMu.Lock()
 	delete(s.c.expSubjects, s)
 	s.c.expSubjectsMu.Unlock()
+	s.c.exp.signalWork()
 	return nil
 }
 
