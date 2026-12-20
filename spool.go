@@ -2186,6 +2186,9 @@ func (c *Client) drainSpoolCapacityDrops() int {
 	if len(drops) == 0 {
 		return 0
 	}
+	if c.exp != nil {
+		c.exp.signalWork()
+	}
 	c.stats.spoolEvicted.Add(uint64(len(drops)))
 	c.notifySpoolDeadLetter(SpoolDropCapacity, drops)
 	return len(drops)
@@ -2567,9 +2570,13 @@ func (c *Client) resendSpooledChunks(deferUntil *time.Time, backoffAttempt *int)
 		return true
 	}
 	var held []spoolEntry
+	var prune bool
 	defer func() {
 		if len(held) > 0 {
 			s.requeueResend(held)
+		}
+		if prune {
+			c.exp.signalWork()
 		}
 	}()
 	// Set before the first pull (see Client.expChunkHeld).
@@ -2582,6 +2589,9 @@ func (c *Client) resendSpooledChunks(deferUntil *time.Time, backoffAttempt *int)
 		// chunk was spooled before it (dropKeyWithdrawnSpoolChunkMembers).
 		pulledAt := c.expKeyWithdrawEpoch.Load()
 		chunk, expired, persistFailed := s.pullResendChunk(c.cfg.BatchSize, c.clock.Now())
+		if c.exp != nil && (len(chunk) > 0 || len(expired) > 0) {
+			prune = true
+		}
 		c.recordSpoolExpired(expired)
 		if persistFailed {
 			c.recordSpoolPersistFailure()
@@ -2674,9 +2684,13 @@ func (c *Client) flushSpooledChunks(ctx context.Context, backoffAttempt *int) (f
 		return nil
 	}
 	var held []spoolEntry
+	var prune bool
 	defer func() {
 		if len(held) > 0 {
 			s.requeueResend(held)
+		}
+		if prune {
+			c.exp.signalWork()
 		}
 		if len(held) > 0 && failure == nil {
 			failure = errExperimentAgePending
@@ -2693,6 +2707,9 @@ func (c *Client) flushSpooledChunks(ctx context.Context, backoffAttempt *int) (f
 		// chunk was spooled before it (dropKeyWithdrawnSpoolChunkMembers).
 		pulledAt := c.expKeyWithdrawEpoch.Load()
 		chunk, expired, persistFailed := s.pullResendChunk(c.cfg.BatchSize, c.clock.Now())
+		if c.exp != nil && (len(chunk) > 0 || len(expired) > 0) {
+			prune = true
+		}
 		c.recordSpoolExpired(expired)
 		if persistFailed {
 			c.recordSpoolPersistFailure()

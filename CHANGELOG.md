@@ -10,6 +10,10 @@
 
 ### Changed
 
+- The experiment worker sleeps when idle. New applications and outcomes wake
+  it, and a timer handles revalidation and retries. No API or storage changes
+  are required.
+
 - Under `Config.ConsentFloor`, the 32-receipt consent outbox now uses
   denial-preferring capacity eviction: pure grant receipts evict oldest-first
   before any retained denial, denials evict oldest-first only when denials fill

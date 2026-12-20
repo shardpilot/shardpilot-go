@@ -368,6 +368,9 @@ func (c *Client) applyConsentDecision(decision ConsentDecision, notices ...Conse
 			c.consentTurnCond.Broadcast()
 		}
 		c.consentTurnMu.Unlock()
+		if c.exp != nil {
+			c.exp.signalWork()
+		}
 		c.consentDecisionsWG.Done()
 	}
 	if analyticsGranted {

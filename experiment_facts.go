@@ -1682,6 +1682,7 @@ func (c *Client) pruneExperimentFactKeys() {
 		return
 	}
 	live, complete := c.liveExperimentFactKeysLocked(experiments)
+	e.pruneRetry = !complete
 	if !complete {
 		return
 	}

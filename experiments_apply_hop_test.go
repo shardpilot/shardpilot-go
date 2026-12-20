@@ -781,6 +781,7 @@ func TestCloseDoesNotWaitOutTheLanesInFlightApply(t *testing.T) {
 	rig.client.ApplyExperimentVariant(expTestScopeKey)
 	rig.client.exp.mu.Lock()
 	rig.client.exp.laneParkedForTests = false
+	rig.client.exp.signalWork()
 	rig.client.exp.mu.Unlock()
 	waitFor(t, 5*time.Second, "the lane's apply request is in flight", func() bool {
 		return len(rig.script.apply.requestsSoFar()) >= 1
