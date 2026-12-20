@@ -38,6 +38,15 @@ behavioral probes. Run `python3 scripts/test_publication_host.py` for preflight 
 Keep refusal controls independent of unrelated SDK files; retain their shared
 derived fixture and the separate complete-tree publication check.
 
+Keep the server in control of feedback scope and preserve the closed label
+sets and operation ID across retries. Reject unrelated success pages and
+mismatched acknowledgements. Run `TestFeedbackForwarding` for sender changes.
+
+Keep experiment scheduling tests on virtual time. Check idle clock reads,
+coalesced wake-ups, deadlines and delivery for the client and its
+`ExperimentSubject` handles.
+Preserve the routing error distinction for event and consent retries.
+
 Keep Remote Config identity out of URLs; cover consent-gated headers and ETag scope separation through the public fetch API.
 
 Keep the complete pinned wire corpus and explicit per-case dispositions intact.
