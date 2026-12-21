@@ -14,6 +14,7 @@ import (
 	"go/printer"
 	"go/token"
 	"io"
+	"io/fs"
 	"mime"
 	"net"
 	"net/http"
@@ -30,6 +31,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/fstest"
 	"time"
 	"unicode"
 )
@@ -3084,47 +3086,85 @@ func TestACollidingCookieAttributeValueIsNotVouched(t *testing.T) {
 	}
 }
 
-// TestEveryLedgerSiteDeclaresOneOfTheEnumeratedForms holds the claim's
-// enumeration against the code.
-//
-// ⚠ THE QUESTION IS CONSTRUCTIVE, NOT LEXICAL. Every ledger call takes the form
-// as a PARAMETER, so this reads which form each site DECLARED rather than
-// guessing from its prose. The first version matched keywords in the reason text
-// and reported three false rejections on correct code -- `a redirect target`
-// contains no word from any form's list -- which is what a lexical criterion does
-// when both sides are English.
-//
-// A fifth form fails to compile, since `captureForm` is a closed set of
-// constants; what this scene adds is that the four constants are the four the
-// claim states, and that every site passes one of them rather than a fabricated
-// value.
-func TestEveryLedgerSiteDeclaresOneOfTheEnumeratedForms(t *testing.T) {
-	claim := ""
+// Each direct ledger call must name an enumerated form. A conversion from a
+// string also compiles, so the parameter type alone cannot enforce the list.
+func ledgerSites(t *testing.T, root fs.FS) (int, []string) {
+	t.Helper()
+	files, err := fs.Glob(root, "*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	known := make(map[string]bool)
+	for _, c := range captureForms {
+		known[formConstName(c)] = true
+	}
+	positions := token.NewFileSet()
+	var invalid []string
 	sites := 0
-	for _, f := range []string{"main.go", "redact.go"} {
-		src, err := os.ReadFile(f)
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := fs.ReadFile(root, name)
 		if err != nil {
-			t.Fatalf("the scene cannot read %s: %v", f, err)
+			t.Fatal(err)
 		}
-		text := string(src)
-		if f == "main.go" {
-			claim = text[:strings.Index(text, "\npackage ")]
+		file, err := parser.ParseFile(positions, name, src, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
 		}
-		re := regexp.MustCompile(`note(?:Structural|Accounted)\((form[A-Za-z]+)`)
-		for _, m := range re.FindAllStringSubmatch(text, -1) {
+		for n := range ast.Preorder(file) {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				continue
+			}
+			fn, ok := ast.Unparen(call.Fun).(*ast.Ident)
+			if !ok || (fn.Name != "noteStructural" && fn.Name != "noteAccounted") {
+				continue
+			}
 			sites++
-			known := false
-			for _, c := range captureForms {
-				if m[1] == formConstName(c) {
-					known = true
-					break
+			if len(call.Args) > 0 {
+				if id, ok := ast.Unparen(call.Args[0]).(*ast.Ident); ok && known[id.Name] {
+					continue
 				}
 			}
-			if !known {
-				t.Errorf("a ledger site declares %s, which is not one of the enumerated forms", m[1])
-			}
+			invalid = append(invalid, positions.Position(call.Pos()).String())
 		}
 	}
+	return sites, invalid
+}
+
+func TestLedgerSitesIncludeNewSourceFiles(t *testing.T) {
+	root := fstest.MapFS{
+		"helper.go": {Data: []byte(`package main
+func helper() {
+	// noteStructural(formUnknown, "comment")
+	noteStructural((formField), "field")
+	noteAccounted(captureForm("unlisted"), "fabricated")
+}`)},
+		"helper_test.go": {Data: []byte(`package main
+func fixture() { noteStructural(formUnknown, "test only") }`)},
+	}
+	sites, invalid := ledgerSites(t, root)
+	if sites != 2 || len(invalid) != 1 || !strings.HasPrefix(invalid[0], "helper.go:5:") {
+		t.Fatalf("expected only the fabricated form to fail among two calls, got %d calls and errors at %v", sites, invalid)
+	}
+}
+
+func TestEveryLedgerSiteDeclaresOneOfTheEnumeratedForms(t *testing.T) {
+	sites, invalid := ledgerSites(t, os.DirFS("."))
+	for _, pos := range invalid {
+		t.Errorf("%s: ledger call must name an enumerated form", pos)
+	}
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, _, ok := strings.Cut(string(src), "\npackage ")
+	if !ok {
+		t.Fatal("missing introductory claim in main.go")
+	}
+	t.Logf("checked %d direct ledger calls", sites)
 	if sites < 10 {
 		t.Fatalf("only %d ledger sites were found, so this scene measures almost nothing", sites)
 	}
