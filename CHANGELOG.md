@@ -10,6 +10,9 @@
 
 ### Changed
 
+- The experiment example checks ledger calls in every non-test Go file in
+  its directory. See [the helper boundaries and verification command](examples/experiments/helper-boundary.md).
+
 - The experiment worker sleeps when idle. New applications and outcomes wake
   it, and a timer handles revalidation and retries. No API or storage changes
   are required.
