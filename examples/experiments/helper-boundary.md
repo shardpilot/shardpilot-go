@@ -9,12 +9,12 @@ an import cycle. The dependencies run in both directions.
 | `main.go` | 15 functions and 1 type | 35 |
 | `redact.go` | 20 functions, 12 variables and 5 constants | 172 |
 
-For example, the recorder calls `noteRequestName` before redaction.
-That function updates the name set and calls `ows` back in the recorder.
-Redaction also uses the capture limits, original response and accounting
-functions. Passing a few strings to a separate formatting package would
-leave those dependencies unresolved. Exporting mutable recording state
-would make its lifetime harder to check.
+For example, the recorder in `main.go` calls `redactTarget` in
+`redact.go`. That function calls `noteAccounted` in `main.go` to
+record the rewrite. Redaction also uses the capture limits and the
+original response. Passing a few strings to a separate formatting
+package would leave those dependencies unresolved. Exporting mutable
+recording state would make its lifetime harder to check.
 
 Revisit the split if another caller needs the same behavior. First give
 each recording explicit ownership of its inputs and accounting state.
