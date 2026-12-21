@@ -65,12 +65,18 @@ func SendShardPilotEvent(ctx context.Context, eventName, userID string, props ma
 }
 ```
 
-From a handler with a live context and a choice from your consent store,
-send one test event. Handle the returned error before reporting success.
+Call the function from your backend with a live context and the choice
+from your consent store. Import your local `telemetry` package and the
+standard library's `errors` package alongside the SDK. Treat a skipped
+event as an expected outcome and propagate configuration or network errors.
 
 ```go
 err := telemetry.SendShardPilotEvent(ctx, "server_action", "tester-1",
 	map[string]any{"action": "play"}, analyticsAllowed)
+if errors.Is(err, shardpilot.ErrConsentDenied) {
+	return nil // No event was sent.
+}
+return err
 ```
 
 This example closes the client after the check. In a long-running service,
