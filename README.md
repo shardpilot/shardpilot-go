@@ -78,7 +78,7 @@ reuse a client, check the choice for each player before tracking, and flush
 and close on shutdown. See [privacy and consent](REFERENCE.md#privacy--consent)
 for the SDK's consent settings and withdrawal behavior.
 
-## See the event
+## Check delivery end-to-end
 
 Open **Data → DebugView** in the same app and environment. Look for
 `server_action` with `action` set to `play` and check the event verdict.

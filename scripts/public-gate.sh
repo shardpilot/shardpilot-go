@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix='public-gate-scenes-') as directory:
         # Keep the real debt-bearing source corpus and its exact baseline. The
         # compact scenes still execute the whole gate against a real index.
         baseline = 'scripts/public-surface-lane-b-baseline.txt'
-        keep = {'README.md', 'REFERENCE.md', baseline, 'scripts/public-gate.sh', 'scripts/check_public_surface.sh'}
+        keep = {'README.md', baseline, 'scripts/public-gate.sh', 'scripts/check_public_surface.sh'}
         keep.update(s.split(' ', 1)[1] for s in (repo / baseline).read_text().splitlines() if s and not s.startswith('#'))
         paths = subprocess.check_output(['git', 'ls-tree', '-rz', '--name-only', tree], cwd=source).decode().split('\0')
         for name in paths:
