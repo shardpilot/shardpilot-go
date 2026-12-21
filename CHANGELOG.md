@@ -10,6 +10,10 @@
 
 ### Changed
 
+- The [quickstart](README.md) checks the player's analytics choice before
+  sending a backend event. The [full SDK reference](REFERENCE.md) retains
+  the configuration, examples and troubleshooting details.
+
 - The experiment example checks ledger calls in every non-test Go file in
   its directory. See [the helper boundaries and verification command](examples/experiments/helper-boundary.md).
 
