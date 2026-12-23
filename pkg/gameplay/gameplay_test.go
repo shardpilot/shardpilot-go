@@ -20,6 +20,7 @@ import (
 type capturedWireEvent struct {
 	EventID       string         `json:"event_id"`
 	EventName     string         `json:"event_name"`
+	EventTS       string         `json:"event_ts"`
 	SchemaVersion int            `json:"schema_version"`
 	Source        string         `json:"source"`
 	UserID        string         `json:"user_id"`
@@ -1003,5 +1004,187 @@ func TestStartBehindBacklogStillValidatesCoreEventID(t *testing.T) {
 	}
 	if len(nonFiller) != 1 || nonFiller[0].EventName != "progression_start" || nonFiller[0].Props["progression_id"] != p1.ID() {
 		t.Fatalf("expected only p1 progression_start, got %+v", nonFiller)
+	}
+}
+
+func TestRestoreUnderDenialStaysDenied(t *testing.T) {
+	t.Parallel()
+	const id = "8c1f6b1e-0a7e-4d53-9d0e-3b1f2a6c7d01"
+	for _, tc := range []struct {
+		name     string
+		decision shardpilot.ConsentDecision
+		grantErr error
+	}{
+		{"denied", shardpilot.ConsentDecisionDenied, nil},
+		{"forced_minor", shardpilot.ConsentDecisionDeniedForcedMinor, shardpilot.ErrConsentForcedMinor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newGameplayHarness(t)
+			if _, err := h.core.SetConsentDecision(tc.decision); err != nil {
+				t.Fatal(err)
+			}
+			p := h.gp.RestoreProgression("player", id, "quest", "escort", &gameplay.RestoreOptions{ElapsedMS: 1000})
+			if p == nil || p.Valid() || gameplay.ErrorCode(p.Err()) != "consent_denied" {
+				t.Fatalf("restore under a denial: valid=%v err=%v, want consent_denied", p.Valid(), p.Err())
+			}
+			if _, err := h.core.SetConsent(true); !errors.Is(err, tc.grantErr) {
+				t.Fatalf("SetConsent(true) = %v, want %v", err, tc.grantErr)
+			}
+			for call, err := range map[string]error{
+				"Finish": p.Finish(gameplay.ResultSuccess, nil),
+				"Reopen": p.Reopen(),
+				"Err":    p.Err(),
+			} {
+				if gameplay.ErrorCode(err) != "consent_denied" {
+					t.Fatalf("%s after a later yes = %v, want consent_denied for good", call, err)
+				}
+			}
+			if evs := h.flushAndDrain(); len(evs) != 0 {
+				t.Fatalf("a progression restored under a denial sent %+v", evs)
+			}
+			if tc.grantErr == nil {
+				if again := h.gp.RestoreProgression("player", id, "quest", "escort", nil); !again.Valid() {
+					t.Fatalf("restore after the yes: %v", again.Err())
+				}
+			}
+		})
+	}
+}
+
+// A denial from an earlier run is in force from the start, without a withdrawal
+// in this process.
+func TestRestoreUnderAStoredDenialIsRefused(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(server.Close)
+	dir := t.TempDir()
+	open := func() *shardpilot.Client {
+		core, err := shardpilot.NewClient(shardpilot.Config{
+			IngestURL:                   server.URL,
+			ServiceToken:                "test-service-token",
+			WorkspaceKey:                "ws-test",
+			AppKey:                      "app-test",
+			EnvironmentKey:              "develop",
+			Source:                      shardpilot.SourceBackend,
+			UserID:                      "player",
+			SpoolDir:                    dir,
+			AllowInsecurePrivateNetwork: true,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		t.Cleanup(func() { _ = core.Close(context.Background()) })
+		return core
+	}
+	first := open()
+	if _, err := first.SetConsentDecision(shardpilot.ConsentDecisionDeniedForcedMinor); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	p := gameplay.New(open()).RestoreProgression("player", "8c1f6b1e-0a7e-4d53-9d0e-3b1f2a6c7d01", "quest", "", nil)
+	if p.Valid() || gameplay.ErrorCode(p.Err()) != "consent_denied" {
+		t.Fatalf("restore under a stored denial: valid=%v err=%v, want consent_denied", p.Valid(), p.Err())
+	}
+}
+
+func TestProgressionEmptiedByDenialCannotBeNamedLater(t *testing.T) {
+	t.Parallel()
+	h := newGameplayHarness(t)
+	finished := h.gp.StartProgression("player", "match", "arena", nil)
+	if err := finished.Finish(gameplay.ResultSuccess, nil); err != nil {
+		t.Fatal(err)
+	}
+	restored := h.gp.RestoreProgression("player", "8c1f6b1e-0a7e-4d53-9d0e-3b1f2a6c7d01", "quest", "", nil)
+	_ = h.flushAndDrain()
+	h.core.SetConsent(false)
+	h.core.SetConsent(true)
+
+	for name, p := range map[string]*gameplay.Progression{"finished": finished, "restored": restored} {
+		for call, err := range map[string]error{
+			"Finish": p.Finish(gameplay.ResultSuccess, nil),
+			"Reopen": p.Reopen(),
+			"Earn":   h.gp.Earn("player", "gems", 5, "match_reward", &gameplay.ResourceOptions{Progression: p}),
+			"Spend":  h.gp.Spend("player", "gems", 5, "shop_purchase", &gameplay.ResourceOptions{Progression: p}),
+			"Parent": h.gp.StartProgression("player", "round", "", &gameplay.StartOptions{Parent: p}).Err(),
+		} {
+			if gameplay.ErrorCode(err) != "consent_denied" {
+				t.Fatalf("%s with a %s progression from before the denial = %v, want consent_denied", call, name, err)
+			}
+		}
+	}
+	if evs := h.flushAndDrain(); len(evs) != 0 {
+		t.Fatalf("progressions emptied by a denial sent %+v", evs)
+	}
+}
+
+func TestPropsWithoutJSONFormAreRefused(t *testing.T) {
+	t.Parallel()
+	h := newGameplayHarness(t)
+	p := h.gp.StartProgression("player", "match", "arena", nil)
+	if !p.Valid() {
+		t.Fatal(p.Err())
+	}
+	_ = h.flushAndDrain()
+
+	cycle := map[string]any{}
+	cycle["self"] = cycle
+	for name, value := range map[string]any{
+		"nan":        math.NaN(),
+		"infinity":   math.Inf(1),
+		"nested_nan": []any{map[string]any{"ratio": math.NaN()}},
+		"channel":    make(chan int),
+		"function":   func() {},
+		"cycle":      cycle,
+	} {
+		props := map[string]any{"fine": 1, "value": value}
+		for call, err := range map[string]error{
+			"StartProgression": h.gp.StartProgression("player", "match", "", &gameplay.StartOptions{Props: props}).Err(),
+			"Finish":           p.Finish(gameplay.ResultSuccess, &gameplay.FinishOptions{Props: props}),
+			"Earn":             h.gp.Earn("player", "gems", 5, "daily_bonus", &gameplay.ResourceOptions{Props: props}),
+		} {
+			if !errors.Is(err, gameplay.ErrInvalidProps) || gameplay.ErrorCode(err) != "invalid_props" {
+				t.Fatalf("%s with a %s = %v, want invalid_props", call, name, err)
+			}
+		}
+	}
+	if p.Ended() {
+		t.Fatal("a refused Finish ended the progression")
+	}
+	if err := p.Finish(gameplay.ResultSuccess, &gameplay.FinishOptions{Props: map[string]any{
+		"ratio": 0.5, "tags": []string{"a", "b"}, "at": time.Unix(0, 0).UTC(), "none": nil,
+	}}); err != nil {
+		t.Fatalf("Finish with ordinary props: %v", err)
+	}
+	if evs := h.flushAndDrain(); len(evs) != 1 || evs[0].EventName != "progression_end" {
+		t.Fatalf("sent %+v, want the one accepted end", evs)
+	}
+}
+
+func TestElapsedNeverFallsWhenTheClockIsSetBack(t *testing.T) {
+	t.Parallel()
+	h := newGameplayHarness(t)
+	p := h.gp.StartProgression("player", "match", "arena", nil)
+	_ = h.flushAndDrain()
+	for _, step := range []struct {
+		advance time.Duration
+		want    int64
+	}{{10 * time.Second, 10000}, {-5 * time.Second, 10000}, {2 * time.Second, 12000}} {
+		h.clock.Advance(step.advance)
+		if got := p.ElapsedMS(); got != step.want {
+			t.Fatalf("ElapsedMS after the clock moved by %v = %d, want %d", step.advance, got, step.want)
+		}
+	}
+	h.clock.Advance(-time.Hour)
+	if err := p.Finish(gameplay.ResultSuccess, nil); err != nil {
+		t.Fatal(err)
+	}
+	if evs := h.flushAndDrain(); len(evs) != 1 || evs[0].Props["duration_ms"] != float64(12000) {
+		t.Fatalf("sent %+v, want one end with duration_ms 12000", evs)
 	}
 }

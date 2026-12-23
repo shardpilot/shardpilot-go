@@ -2584,14 +2584,8 @@ func (c *Client) recordDiscardedCloseRemnant(batch []Event) {
 		return
 	}
 	discarded := len(batch)
-	for {
-		select {
-		case <-c.queue.ch:
-			discarded++
-			continue
-		default:
-		}
-		break
+	for _, ok := c.queue.receive(); ok; _, ok = c.queue.receive() {
+		discarded++
 	}
 	if discarded == 0 {
 		return

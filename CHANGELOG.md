@@ -9,8 +9,11 @@
   (`StartProgression`, `RestoreProgression`, `Finish`, `Reopen`, `ID`,
   `ElapsedMS`) emitting `progression_start` / `progression_end` v2, immediate
   server-authoritative resource transactions (`Earn`, `Spend`) emitting
-  `economy_tx` v2, queue-full backpressure and deadline-bounded `Flush`/`Close`
-  draining, verified against `conformance/gameplay-v1.json`.
+  `economy_tx` v2, verified against `conformance/gameplay-v1.json`. When a call
+  returns without an error, its event is sent: a start waits for room in a full
+  queue, and `gameplay.Client.Close` repeats failed deliveries until its
+  deadline. A consent denial empties open progressions for good. See
+  [Gameplay layer](REFERENCE.md#gameplay-layer).
 - Optional typed `TransactionID` and `Store` fields on `shardpilot.Purchase`
   (written to `props.transaction_id` and `props.store` when set) and
   `Client.Source()` accessor.

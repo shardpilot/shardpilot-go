@@ -16,8 +16,9 @@ type Clock struct {
 	now          func() time.Time
 	initialized  bool
 	backgrounded bool
-	activeTotal  time.Duration
-	resumedAt    time.Time
+	// activeTotal is the active time up to lastAt, the latest reading.
+	activeTotal time.Duration
+	lastAt      time.Time
 }
 
 // New returns an active-time clock backed by now. If now is nil, time.Now is
@@ -29,7 +30,7 @@ func New(now func() time.Time) *Clock {
 	return &Clock{
 		now:         now,
 		initialized: true,
-		resumedAt:   now(),
+		lastAt:      now(),
 	}
 }
 
@@ -40,30 +41,32 @@ func (c *Clock) currentNowLocked() time.Time {
 	return time.Now()
 }
 
-func (c *Clock) ensureInitLocked(t time.Time) {
+// advanceLocked brings activeTotal up to the present reading. A reading earlier
+// than the last one, from a wall clock that was set back, adds nothing and is
+// where the count goes on from: active time never falls, and does not stand still
+// until the clock has caught up.
+func (c *Clock) advanceLocked() {
+	t := c.currentNowLocked()
 	if !c.initialized {
 		c.initialized = true
-		c.resumedAt = t
+		c.lastAt = t
 	}
+	if delta := t.Sub(c.lastAt); delta > 0 && !c.backgrounded {
+		c.activeTotal += delta
+	}
+	c.lastAt = t
 }
 
 // ActiveNow returns the cumulative active foreground duration elapsed on this
-// clock. Backward wall-clock jumps are clamped to zero so active time is
-// monotonic non-decreasing.
+// clock. It never returns less than it did before, also when the wall clock
+// moves back.
 func (c *Clock) ActiveNow() time.Duration {
 	if c == nil {
 		return 0
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	t := c.currentNowLocked()
-	c.ensureInitLocked(t)
-	if c.backgrounded {
-		return c.activeTotal
-	}
-	if delta := t.Sub(c.resumedAt); delta > 0 {
-		return c.activeTotal + delta
-	}
+	c.advanceLocked()
 	return c.activeTotal
 }
 
@@ -75,14 +78,7 @@ func (c *Clock) Pause() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	t := c.currentNowLocked()
-	c.ensureInitLocked(t)
-	if c.backgrounded {
-		return
-	}
-	if delta := t.Sub(c.resumedAt); delta > 0 {
-		c.activeTotal += delta
-	}
+	c.advanceLocked()
 	c.backgrounded = true
 }
 
@@ -94,12 +90,7 @@ func (c *Clock) Resume() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	t := c.currentNowLocked()
-	c.ensureInitLocked(t)
-	if !c.backgrounded {
-		return
-	}
-	c.resumedAt = t
+	c.advanceLocked()
 	c.backgrounded = false
 }
 

@@ -46,7 +46,7 @@ func TestClockExcludesPausedTimeAndSupportsConcurrentMarks(t *testing.T) {
 	if clk.IsPaused() {
 		t.Fatal("expected active after Resume")
 	}
-	// Idempotent second Resume must not reset resumedAt.
+	// Idempotent second Resume must not lose the time before it.
 	fn.Advance(800 * time.Millisecond)
 	clk.Resume()
 	fn.Advance(1000 * time.Millisecond)
@@ -77,6 +77,33 @@ func TestClockClampsBackwardJumpAndNilReceiver(t *testing.T) {
 	nilClock.Resume()
 	if nilClock.ActiveNow() != 0 || nilClock.IsPaused() {
 		t.Fatal("nil clock must return zero/false safely")
+	}
+}
+
+func TestClockNeverFallsWhenSetBack(t *testing.T) {
+	fn := &fakeNow{t: time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)}
+	clk := New(fn.Now)
+	for i, step := range []struct {
+		advance time.Duration
+		after   func()
+		want    time.Duration
+	}{
+		{10 * time.Second, nil, 10 * time.Second},
+		// Set back: nothing is taken away, and time goes on from here.
+		{-5 * time.Second, nil, 10 * time.Second},
+		{2 * time.Second, nil, 12 * time.Second},
+		// Set back right before a pause and during it.
+		{-time.Hour, clk.Pause, 12 * time.Second},
+		{-time.Hour, clk.Resume, 12 * time.Second},
+		{3 * time.Second, nil, 15 * time.Second},
+	} {
+		fn.Advance(step.advance)
+		if step.after != nil {
+			step.after()
+		}
+		if got := clk.ActiveNow(); got != step.want {
+			t.Fatalf("step %d: active time = %v, want %v", i, got, step.want)
+		}
 	}
 }
 

@@ -2804,14 +2804,8 @@ func (c *Client) spoolCloseRemnant(batch []Event) (gateRefused int, mirrored []s
 		return 0, nil, 0, 0, 0
 	}
 	remnant := batch
-	for {
-		select {
-		case event := <-c.queue.ch:
-			remnant = append(remnant, event)
-			continue
-		default:
-		}
-		break
+	for event, ok := c.queue.receive(); ok; event, ok = c.queue.receive() {
+		remnant = append(remnant, event)
 	}
 	// The remnant spool is a transport handoff too (the spooled envelopes
 	// resend at the next launch): a fact the real-subjects sentinel

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	shardpilot "github.com/shardpilot/shardpilot-go"
+	"github.com/shardpilot/shardpilot-go/internal/corehook"
 )
 
 const (
@@ -93,9 +94,16 @@ func (c *Client) recordResource(direction shardpilot.EconomyDirection, player, r
 	}
 
 	var progID string
+	var admission corehook.Admission
 	if cfg.Progression != nil {
 		if !cfg.Progression.Valid() {
 			return fmt.Errorf("%w: progression handle is invalid", ErrInvalidProgression)
+		}
+		if cfg.Progression.emptied() {
+			return shardpilot.ErrConsentDenied
+		}
+		if cfg.Progression.client.core == c.core {
+			admission.After = &cfg.Progression.began
 		}
 		progID = cfg.Progression.ID()
 	} else if cfg.ProgressionID != "" {
@@ -147,10 +155,8 @@ func (c *Client) recordResource(direction shardpilot.EconomyDirection, player, r
 		delete(props, "match_id")
 	}
 
-	c.drainPendingStarts()
-
 	version := serverEconomySchemaVer
-	return c.core.Enqueue(shardpilot.Event{
+	_, err = corehook.Enqueue(c.core, shardpilot.Event{
 		ID:              cfg.EventID,
 		Name:            eventEconomyTx,
 		SchemaVersion:   &version,
@@ -160,5 +166,6 @@ func (c *Client) recordResource(direction shardpilot.EconomyDirection, player, r
 		SessionID:       strings.TrimSpace(cfg.SessionID),
 		SessionSequence: cfg.SessionSequence,
 		Props:           props,
-	})
+	}, admission)
+	return err
 }

@@ -1,13 +1,13 @@
 package gameplay
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
 	shardpilot "github.com/shardpilot/shardpilot-go"
+	"github.com/shardpilot/shardpilot-go/internal/corehook"
 	"github.com/shardpilot/shardpilot-go/internal/uuidv7"
 )
 
@@ -88,6 +88,10 @@ type FinishOptions struct {
 // event. A Progression ends via Finish and may be continued via Reopen (which
 // increments continues and resumes active timing without counting the paused
 // interval between Finish and Reopen).
+//
+// Withdrawing analytics consent empties every Progression that exists at that
+// moment: from then on Finish and Reopen refuse with shardpilot.ErrConsentDenied,
+// also after consent is granted again.
 type Progression struct {
 	client     *Client
 	refusedErr error
@@ -105,34 +109,34 @@ type Progression struct {
 
 	anonymousID string
 	sessionID   string
-	denialEpoch uint64
+	// began is the receipt of the start event, or stands for it after a restore.
+	// Every later event of the progression is admitted after it.
+	began corehook.Receipt
 
-	mu             sync.Mutex
-	accumulated    time.Duration
-	segmentStart   time.Duration
-	ended          bool
-	denied         bool
-	startFailedErr error
-	continues      int64
-}
-
-func (p *Progression) markStartFailed(err error) {
-	if p == nil || err == nil {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if errors.Is(err, shardpilot.ErrConsentDenied) {
-		p.denied = true
-		return
-	}
-	if p.startFailedErr == nil {
-		p.startFailedErr = err
-	}
+	mu           sync.Mutex
+	accumulated  time.Duration
+	segmentStart time.Duration
+	ended        bool
+	continues    int64
 }
 
 func refusedProgression(err error) *Progression {
 	return &Progression{refusedErr: err}
+}
+
+// emptied reports whether consent was withdrawn since p was started or restored.
+// A denial moves the client on from that generation for good.
+func (p *Progression) emptied() bool {
+	epoch, _ := corehook.State(p.client.core)
+	return epoch != p.began.Epoch
+}
+
+// elapsedLocked is the active duration so far; p.mu is held.
+func (p *Progression) elapsedLocked() time.Duration {
+	if p.ended {
+		return p.accumulated
+	}
+	return p.accumulated + max(p.client.activeNow()-p.segmentStart, 0)
 }
 
 // Valid reports whether this Progression handle is usable (not nil and not
@@ -227,21 +231,18 @@ func (p *Progression) ElapsedMS() int64 {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	total := p.accumulated
-	if !p.ended {
-		if delta := p.client.activeNow() - p.segmentStart; delta > 0 {
-			total += delta
-		}
-	}
-	if total < 0 {
-		return 0
-	}
-	return total.Milliseconds()
+	return p.elapsedLocked().Milliseconds()
 }
 
 // StartProgression opens a new progression for player and enqueues
 // progression_start (schema_version 2). It never returns nil: on validation or
 // enqueue failure it returns a refused Progression whose Err() explains why.
+//
+// A full queue does not refuse a start: its event waits in memory and is sent, as
+// it was at this call, once there is room. Until then Finish of this progression,
+// and Earn and Spend that name it, are refused with shardpilot.ErrQueueFull, so
+// its start always goes first. As many starts wait as the queue holds events, and
+// at least 1000; past that a start is refused with the same error.
 func (c *Client) StartProgression(player, kind, name string, opts *StartOptions) *Progression {
 	if err := c.requireBackendSource(eventProgressionStart); err != nil {
 		return refusedProgression(err)
@@ -295,11 +296,9 @@ func (c *Client) StartProgression(player, kind, name string, opts *StartOptions)
 		return refusedProgression(err)
 	}
 
-	trimmedPlayer := strings.TrimSpace(player)
-	denialEpoch := c.core.ConsentDenialEpoch()
 	p := &Progression{
 		client:       c,
-		player:       trimmedPlayer,
+		player:       strings.TrimSpace(player),
 		id:           id,
 		kind:         kind,
 		name:         trimmedName,
@@ -309,7 +308,6 @@ func (c *Client) StartProgression(player, kind, name string, opts *StartOptions)
 		parentID:     parentID,
 		anonymousID:  strings.TrimSpace(cfg.AnonymousID),
 		sessionID:    strings.TrimSpace(cfg.SessionID),
-		denialEpoch:  denialEpoch,
 		segmentStart: c.activeNow(),
 	}
 	if cfg.Index != nil {
@@ -324,7 +322,7 @@ func (c *Client) StartProgression(player, kind, name string, opts *StartOptions)
 	delete(props, "late")
 
 	version := serverProgressionSchemaVer
-	startEvent := shardpilot.Event{
+	p.began, err = corehook.Enqueue(c.core, shardpilot.Event{
 		ID:              cfg.EventID,
 		Name:            eventProgressionStart,
 		SchemaVersion:   &version,
@@ -334,17 +332,17 @@ func (c *Client) StartProgression(player, kind, name string, opts *StartOptions)
 		SessionID:       p.sessionID,
 		SessionSequence: cfg.SessionSequence,
 		Props:           props,
-	}
-	if err := c.enqueueOrDeferStart(p, startEvent, denialEpoch); err != nil {
+	}, corehook.Admission{Wait: true})
+	if err != nil {
 		return refusedProgression(err)
 	}
-
 	return p
 }
 
 // RestoreProgression resumes a progression after a server restart without
-// emitting progression_start. It never returns nil: on validation failure it
-// returns a refused Progression whose Err() explains why.
+// emitting progression_start. It never returns nil: on validation failure, and
+// while analytics consent is denied, it returns a refused Progression whose Err()
+// explains why. One refused for consent stays refused after a later grant.
 func (c *Client) RestoreProgression(player, id, kind, name string, opts *RestoreOptions) *Progression {
 	if err := c.requireBackendSource(eventProgressionEnd); err != nil {
 		return refusedProgression(err)
@@ -385,6 +383,10 @@ func (c *Client) RestoreProgression(player, id, kind, name string, opts *Restore
 		return refusedProgression(fmt.Errorf("%w: got %d", ErrInvalidElapsedMS, cfg.ElapsedMS))
 	}
 
+	epoch, refusal := corehook.State(c.core)
+	if refusal != nil {
+		return refusedProgression(refusal)
+	}
 	p := &Progression{
 		client:       c,
 		player:       strings.TrimSpace(player),
@@ -397,7 +399,7 @@ func (c *Client) RestoreProgression(player, id, kind, name string, opts *Restore
 		parentID:     parentID,
 		anonymousID:  strings.TrimSpace(cfg.AnonymousID),
 		sessionID:    strings.TrimSpace(cfg.SessionID),
-		denialEpoch:  c.core.ConsentDenialEpoch(),
+		began:        corehook.Receipt{Epoch: epoch},
 		accumulated:  time.Duration(cfg.ElapsedMS) * time.Millisecond,
 		segmentStart: c.activeNow(),
 	}
@@ -415,6 +417,8 @@ func (c *Client) RestoreProgression(player, id, kind, name string, opts *Restore
 //
 // All typed start fields are repeated on progression_end; start's custom props
 // are not repeated. Calling Finish again without Reopen returns ErrAlreadyEnded.
+// A refused Finish, with shardpilot.ErrQueueFull for example, leaves the
+// progression open with its clock running, and may be called again.
 func (p *Progression) Finish(result Result, opts *FinishOptions) error {
 	if p == nil {
 		return ErrClientNotInitialized
@@ -447,32 +451,17 @@ func (p *Progression) Finish(result Result, opts *FinishOptions) error {
 		return err
 	}
 
-	// Drain any pending start events before taking p.mu so lock ordering stays
-	// strictly p.mu -> c.pendingMu and any terminal start failure propagates to p.
-	p.client.drainPendingStarts()
-
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.denied || p.client.core.ConsentDenialEpoch() != p.denialEpoch {
-		p.denied = true
+	if p.emptied() {
 		return shardpilot.ErrConsentDenied
-	}
-	if p.startFailedErr != nil {
-		return p.startFailedErr
 	}
 	if p.ended {
 		return ErrAlreadyEnded
 	}
 
-	elapsed := p.accumulated
-	if delta := p.client.activeNow() - p.segmentStart; delta > 0 {
-		elapsed += delta
-	}
-	if elapsed < 0 {
-		elapsed = 0
-	}
-
+	elapsed := p.elapsedLocked()
 	durationMS := elapsed.Milliseconds()
 	if cfg.DurationMS != nil {
 		durationMS = *cfg.DurationMS
@@ -499,15 +488,8 @@ func (p *Progression) Finish(result Result, opts *FinishOptions) error {
 	}
 	delete(props, "late")
 
-	// If this progression's start event is still waiting behind a full queue,
-	// refuse Finish with ErrQueueFull and leave the progression open with its
-	// clock running so the caller can retry once room opens.
-	if p.client.hasPendingStartFor(p) {
-		return shardpilot.ErrQueueFull
-	}
-
 	version := serverProgressionSchemaVer
-	if err := p.client.core.Enqueue(shardpilot.Event{
+	if _, err := corehook.Enqueue(p.client.core, shardpilot.Event{
 		ID:            cfg.EventID,
 		Name:          eventProgressionEnd,
 		SchemaVersion: &version,
@@ -516,11 +498,7 @@ func (p *Progression) Finish(result Result, opts *FinishOptions) error {
 		AnonymousID:   p.anonymousID,
 		SessionID:     p.sessionID,
 		Props:         props,
-	}); err != nil {
-		if errors.Is(err, shardpilot.ErrConsentDenied) {
-			p.accumulated = elapsed
-			p.denied = true
-		}
+	}, corehook.Admission{After: &p.began}); err != nil {
 		return err
 	}
 
@@ -547,12 +525,12 @@ func (p *Progression) Reopen() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.denied || p.client.core.ConsentDenialEpoch() != p.denialEpoch {
-		p.denied = true
+	epoch, refusal := corehook.State(p.client.core)
+	if epoch != p.began.Epoch {
 		return shardpilot.ErrConsentDenied
 	}
-	if p.startFailedErr != nil {
-		return p.startFailedErr
+	if refusal != nil {
+		return refusal
 	}
 	if !p.ended {
 		return ErrNotEnded
@@ -609,6 +587,9 @@ func resolveParentID(parent *Progression, parentID string) (string, error) {
 	if parent != nil {
 		if !parent.Valid() {
 			return "", fmt.Errorf("%w: parent progression is invalid", ErrInvalidParentID)
+		}
+		if parent.emptied() {
+			return "", shardpilot.ErrConsentDenied
 		}
 		return parent.ID(), nil
 	}

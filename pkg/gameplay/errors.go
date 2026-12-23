@@ -50,6 +50,9 @@ var (
 	ErrInvalidItemType = errors.New("invalid_item_type: item_type must be 1..128 characters")
 	// ErrInvalidItemID refuses a whitespace-only or over-128-character item_id.
 	ErrInvalidItemID = errors.New("invalid_item_id: item_id must be 1..128 characters")
+	// ErrInvalidProps refuses a caller custom prop whose value has no JSON form,
+	// for example a NaN.
+	ErrInvalidProps = errors.New("invalid_props: custom property values must have a JSON form")
 	// ErrReservedPropPrefix refuses any caller custom prop key starting with "sp_".
 	ErrReservedPropPrefix = errors.New("reserved_prop_prefix: custom property keys may not start with sp_")
 	// ErrClientNotInitialized refuses calls on a nil gameplay or core client.
@@ -110,6 +113,8 @@ func ErrorCode(err error) string {
 		return "invalid_item_type"
 	case errors.Is(err, ErrInvalidItemID):
 		return "invalid_item_id"
+	case errors.Is(err, ErrInvalidProps):
+		return "invalid_props"
 	case errors.Is(err, ErrReservedPropPrefix):
 		return "reserved_prop_prefix"
 	case errors.Is(err, ErrClientNotInitialized), errors.Is(err, shardpilot.ErrNotInitialized):

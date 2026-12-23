@@ -309,7 +309,9 @@ while consent is unknown. This server-side SDK does the inverse:
 ### Optional Gameplay Layer (`pkg/gameplay`)
 
 When instrumenting a Go game server, wrap a `SourceBackend` core client with
-`gp := gameplay.New(client)` and call `gp.Close(ctx)` on shutdown. Every call
+`gp := gameplay.New(client)`. On shutdown call `gp.Close(ctx)` in place of
+`client.Close(ctx)`, with a context that has a deadline: it repeats failed
+deliveries until then. Every call
 takes the player ID as its first argument, and callers own the returned
 `*gameplay.Progression` handles (for example, eight handles for an eight-player
 match). Existing typed helpers (`TrackPurchase`, `EnqueuePurchase`,
@@ -345,6 +347,9 @@ err = match.Finish(gameplay.ResultSuccess, &gameplay.FinishOptions{
     Score: gameplay.Float64(8),
     Props: map[string]any{"placement": 1}, // keys starting with "sp_" are reserved
 })
+if errors.Is(err, shardpilot.ErrQueueFull) {
+    // Refused calls change nothing: the match is still open, call Finish again later.
+}
 ```
 
 ```go

@@ -109,7 +109,14 @@ Import `github.com/shardpilot/shardpilot-go/pkg/gameplay` when instrumenting a g
 
 ```go
 gp := gameplay.New(client)
-defer gp.Close(context.Background())
+// On shutdown, in place of client.Close: sends what was accepted and closes client.
+defer func() {
+    ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+    defer cancel()
+    if err := gp.Close(ctx); err != nil {
+        log.Printf("some gameplay events may not have been delivered: %v", err)
+    }
+}()
 
 // Start one progression handle per player (for example, eight handles in an eight-player match).
 // StartProgression never returns nil; check p.Valid() / p.Err() on refusal.
@@ -120,15 +127,21 @@ _ = gp.Earn(playerID, "gems", 5, "match_reward", &gameplay.ResourceOptions{
     BalanceAfter: gameplay.Float64(45),
     Progression:  match,
 })
-_ = match.Finish(gameplay.ResultSuccess, &gameplay.FinishOptions{
+err := match.Finish(gameplay.ResultSuccess, &gameplay.FinishOptions{
     Score: gameplay.Float64(8),
     Props: map[string]any{"placement": 1},
 })
+if errors.Is(err, shardpilot.ErrQueueFull) {
+    // Nothing changed and the match is still open: call Finish again a little later.
+}
 ```
 
 - **Progressions (`progression_start` / `progression_end` v2):** `StartProgression(player, kind, name, opts)` returns a non-nil `*gameplay.Progression` handle that tracks active duration (`ElapsedMS`) and ends via `Finish(result, opts)` (`ResultSuccess`, `ResultFailure`, `ResultDraw`, `ResultAbandoned`, `ResultEnded`). Call `Reopen()` to continue the same attempt (pausing elapsed time while closed and incrementing `continues`). Call `RestoreProgression(player, id, kind, name, opts)` after a server restart without emitting a second start event.
 - **Resources (`economy_tx` v2):** `Earn(player, resource, amount, reason, opts)` and `Spend(player, resource, amount, reason, opts)` emit immediately with whole-number `amount >= 1`. Reasons `match_reward` and `tower_upgrade` require a progression and carry its ID in both `progression_id` and `match_id`; `shop_purchase` and other reasons never carry `match_id`.
-- **Custom properties & backpressure:** Typed keys always take precedence over caller props; caller prop keys starting with `sp_` are reserved and refused with `reserved_prop_prefix`. When the queue is full, `Finish`, `Earn`, and `Spend` return `shardpilot.ErrQueueFull` (`queue_full`) without mutating state, while `StartProgression` returns a working handle whose start event drains when room opens; `gp.Flush(ctx)` and `gp.Close(ctx)` drain accepted waiting starts as long as `ctx` allows.
+- **Answers:** When a call returns without an error, its event will be sent; a refused call changes nothing and says why (`gameplay.ErrorCode(err)`). When the queue is full, `Finish`, `Earn`, and `Spend` return `shardpilot.ErrQueueFull` (`queue_full`) and may be called again, while `StartProgression` still returns a working handle whose start event is sent when there is room.
+- **Shutdown:** `gp.Close(ctx)` sends everything accepted and repeats a delivery that fails for a passing reason until `ctx`'s deadline, so give it one. Without a deadline the first such failure ends it.
+- **Consent:** Withdrawing analytics consent empties every progression that exists. It answers `consent_denied` from then on, also after a later grant, and so does one restored while consent is denied.
+- **Custom properties:** Typed keys always take precedence over caller props. Caller prop keys starting with `sp_` are refused with `reserved_prop_prefix`, and values without a JSON form, such as a NaN, with `invalid_props`.
 
 See [Gameplay layer](REFERENCE.md#gameplay-layer) for the full contract.
 
