@@ -21,7 +21,8 @@ import (
 // when a goroutine is still blocked after the test function returned, so every
 // one of them also proves that Close leaves no goroutine behind.
 
-// fakeIngest answers the SDK's batch requests in process.
+// fakeIngest answers the SDK's batch requests in process. Like the ingest
+// service it refuses a whole request that carries one event_id twice.
 type fakeIngest struct {
 	// reply may answer the n-th batch request (from 1) itself. A nil response
 	// with a nil error accepts the batch.
@@ -51,6 +52,13 @@ func (f *fakeIngest) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if err := r.Context().Err(); err != nil {
 		return nil, err
+	}
+	ids := map[string]bool{}
+	for _, ev := range batch.Events {
+		if ids[ev.EventID] {
+			return answer(http.StatusBadRequest, `{"error":{"code":"validation_error"}}`, ""), nil
+		}
+		ids[ev.EventID] = true
 	}
 	f.mu.Lock()
 	f.accepted = append(f.accepted, batch.Events...)
@@ -223,19 +231,78 @@ func TestCloseDeliversAcceptedStartsThroughFailures(t *testing.T) {
 				release := blockQueue(t, gp, ingest)
 				started := startWaiting(t, gp, 5)
 
-				release()
 				ctx, cancel := deadline(time.Minute)
 				defer cancel()
-				if err := gp.Close(ctx); err != nil {
-					if !tc.refused {
-						t.Fatalf("Close: %v", err)
-					}
+				closed := make(chan error, 1)
+				go func() { closed <- gp.Close(ctx) }()
+				synctest.Wait()
+				release()
+				if err := <-closed; tc.refused {
 					requireStatus(t, err, 400)
+				} else if err != nil {
+					t.Fatalf("Close: %v", err)
 				}
 				requireStarts(t, ingest, started)
 			})
 		})
 	}
+}
+
+// A batch that is lost for good stays lost when a later attempt succeeds, so
+// Close must say so.
+func TestCloseReportsALossThatLaterAttemptsHide(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ingest := &fakeIngest{reply: func(n int, _ *http.Request) (*http.Response, error) {
+			switch n {
+			case 2:
+				return answer(400, `{"error":{"code":"validation_error"}}`, ""), nil
+			case 3:
+				return answer(503, "", "0"), nil
+			}
+			return nil, nil
+		}}
+		gp := newVirtualClient(t, ingest, 2, 2)
+		release := blockQueue(t, gp, ingest)
+		started := startWaiting(t, gp, 6)
+
+		ctx, cancel := deadline(time.Minute)
+		defer cancel()
+		closed := make(chan error, 1)
+		go func() { closed <- gp.Close(ctx) }()
+		synctest.Wait()
+		release()
+		requireStatus(t, <-closed, 400)
+		// The refused batch held the two events queued before the starts.
+		requireStarts(t, ingest, started)
+		requireStatus(t, gp.Close(ctx), 400)
+	})
+}
+
+// An event that met a 503 is given up after 15 minutes, because the service may
+// have taken it. When that happens during Close it is a loss like any other.
+func TestCloseReportsAnEventWhoseTimeRanOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		begin := time.Now()
+		ingest := &fakeIngest{reply: func(int, *http.Request) (*http.Response, error) {
+			if time.Since(begin) < 16*time.Minute {
+				return answer(503, "", ""), nil
+			}
+			return nil, nil
+		}}
+		gp := newVirtualClient(t, ingest, 10, 10)
+		startWaiting(t, gp, 1)
+		time.Sleep(14 * time.Minute)
+		late := startWaiting(t, gp, 1)
+		time.Sleep(time.Minute)
+
+		ctx, cancel := deadline(5 * time.Minute)
+		defer cancel()
+		err := gp.Close(ctx)
+		requireStarts(t, ingest, late)
+		if err == nil {
+			t.Fatal("Close reported success although the first start was given up")
+		}
+	})
 }
 
 func TestClosePacesItsAttempts(t *testing.T) {
@@ -796,6 +863,237 @@ func TestCloseDuringPlayDeliversWhatWasAccepted(t *testing.T) {
 		requireStartsBeforeEnds(t, events, wantEnds)
 		if len(wantEnds) == 0 || len(events) != len(wantStarts)+len(wantEnds) {
 			t.Fatalf("delivered %d events, want %d starts and %d ends", len(events), len(wantStarts), len(wantEnds))
+		}
+	})
+}
+
+// liveMatch has a JSON form that reads its own progression.
+type liveMatch struct{ progression *gameplay.Progression }
+
+func (m liveMatch) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]int64{"elapsed_ms": m.progression.ElapsedMS()})
+}
+
+// room is the usual shape of a game's state: one lock around everything, held
+// while the tick calls the progression and while the room is encoded.
+type room struct {
+	mu          sync.Mutex
+	progression *gameplay.Progression
+	encoding    chan struct{}
+	ticking     chan struct{}
+}
+
+func (r *room) MarshalJSON() ([]byte, error) {
+	// Let the tick take the lock first.
+	r.encoding <- struct{}{}
+	<-r.ticking
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return []byte(`{"players":8}`), nil
+}
+
+func (r *room) tick() {
+	for range r.encoding {
+		r.mu.Lock()
+		r.ticking <- struct{}{}
+		r.progression.ElapsedMS()
+		r.mu.Unlock()
+	}
+}
+
+func TestFinishTakesPropsThatUseTheProgression(t *testing.T) {
+	// On the real clock: a goroutine that waits for a mutex stops virtual time.
+	for name, value := range map[string]func(*testing.T, *gameplay.Progression) any{
+		"reads_its_progression": func(_ *testing.T, p *gameplay.Progression) any { return liveMatch{p} },
+		"shares_a_lock_with_the_tick": func(t *testing.T, p *gameplay.Progression) any {
+			r := &room{progression: p, encoding: make(chan struct{}), ticking: make(chan struct{})}
+			go r.tick()
+			t.Cleanup(func() { close(r.encoding) })
+			return r
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gp := newVirtualClient(t, &fakeIngest{}, 10, 10)
+			p := gp.StartProgression("player", "match", "", nil)
+			if !p.Valid() {
+				t.Fatal(p.Err())
+			}
+			props := map[string]any{"room": value(t, p)}
+			finished := make(chan error, 1)
+			go func() { finished <- p.Finish(gameplay.ResultSuccess, &gameplay.FinishOptions{Props: props}) }()
+			select {
+			case err := <-finished:
+				if err != nil {
+					t.Fatalf("Finish: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Finish never returned")
+			}
+			ctx, cancel := deadline(5 * time.Second)
+			defer cancel()
+			if err := gp.Close(ctx); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		})
+	}
+}
+
+// changing counts how often it is encoded, and has a JSON form only once.
+type changing struct{ encoded int }
+
+func (c *changing) MarshalJSON() ([]byte, error) {
+	if c.encoded++; c.encoded > 1 {
+		return nil, errors.New("encoded again")
+	}
+	return []byte(`"once"`), nil
+}
+
+// A value is encoded in the call and never again: what was accepted is what is
+// sent, and no code of the game runs later, on another goroutine or under a lock.
+func TestEveryCallEncodesItsPropsOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ingest := &fakeIngest{}
+		gp := newVirtualClient(t, ingest, 10, 10)
+		p := gp.StartProgression("player", "match", "", nil)
+		for call, do := range map[string]func(map[string]any) error{
+			"StartProgression": func(props map[string]any) error {
+				return gp.StartProgression("player", "round", "", &gameplay.StartOptions{Props: props}).Err()
+			},
+			"Finish": func(props map[string]any) error {
+				return p.Finish(gameplay.ResultSuccess, &gameplay.FinishOptions{Props: props})
+			},
+			"Earn": func(props map[string]any) error {
+				return gp.Earn("player", "gems", 5, "daily_bonus", &gameplay.ResourceOptions{Props: props})
+			},
+			"Spend": func(props map[string]any) error {
+				return gp.Spend("player", "gems", 5, "shop_purchase", &gameplay.ResourceOptions{Props: props})
+			},
+		} {
+			value := &changing{}
+			if err := do(map[string]any{"call": call, "value": value}); err != nil {
+				t.Fatalf("%s: %v", call, err)
+			}
+			if value.encoded != 1 {
+				t.Fatalf("%s encoded its property %d times, want once", call, value.encoded)
+			}
+		}
+		ctx, cancel := deadline(time.Minute)
+		defer cancel()
+		if err := gp.Close(ctx); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		sent := 0
+		for _, ev := range ingest.delivered() {
+			if ev.Props["call"] != nil && ev.Props["value"] == "once" {
+				sent++
+			}
+		}
+		if sent != 4 {
+			t.Fatalf("%d of 4 calls arrived with their property", sent)
+		}
+	})
+}
+
+// A message that is delivered twice makes the game call Earn twice with one
+// EventID. The player gets the reward once, and nobody else loses theirs.
+func TestRepeatedEventIDCostsNoOtherPlayer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ingest := &fakeIngest{}
+		gp := newVirtualClient(t, ingest, 25, 100)
+		const repeated = "2dfb9dbf-b7fa-5dd1-a311-aa0616c0bd9f"
+		for player := range 10 {
+			if err := gp.Earn(fmt.Sprintf("player_%d", player), "gems", 5, "daily_bonus", nil); err != nil {
+				t.Fatal(err)
+			}
+			if player == 3 || player == 7 {
+				if err := gp.Earn("player_paid", "gems", 100, "purchase", &gameplay.ResourceOptions{EventID: repeated}); err != nil {
+					t.Fatalf("Earn with a repeated EventID: %v", err)
+				}
+			}
+		}
+		// All of them are in one batch before it is sent.
+		synctest.Wait()
+		ctx, cancel := deadline(time.Minute)
+		defer cancel()
+		if err := gp.Close(ctx); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		paid, others := 0, 0
+		for _, ev := range ingest.delivered() {
+			if ev.EventID == repeated {
+				paid++
+			} else {
+				others++
+			}
+		}
+		if paid != 1 || others != 10 {
+			t.Fatalf("the repeated reward arrived %d times and %d of 10 other rewards arrived", paid, others)
+		}
+	})
+}
+
+// A resource call belongs to the player and the session it was made with, also
+// when the backend names another player for the same match before it is sent.
+func TestResourcesStayWithThePlayerAndSessionOfTheirCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ingest := &fakeIngest{}
+		gp := newVirtualClient(t, ingest, 1, 20)
+		// The worker is held in its first request, so everything below is still
+		// unsent when the next player is named.
+		gate := make(chan struct{})
+		ingest.reply = func(n int, _ *http.Request) (*http.Response, error) {
+			if n == 1 {
+				<-gate
+			}
+			return nil, nil
+		}
+		match := gp.StartProgression("player_1", "match", "arena", &gameplay.StartOptions{SessionID: "session_1"})
+		synctest.Wait()
+		// The same match under another player, by its own handle and by a second one.
+		other := gp.RestoreProgression("player_3", match.ID(), "match", "arena", &gameplay.RestoreOptions{SessionID: "session_3"})
+		calls := []struct {
+			do              func(string, string, float64, string, *gameplay.ResourceOptions) error
+			player, session string
+			progression     *gameplay.Progression
+		}{
+			{gp.Earn, "player_1", "session_1", match},
+			{gp.Earn, "player_2", "session_2", match},
+			{gp.Spend, "player_3", "session_3", other},
+			{gp.Spend, "player_1", "session_1b", match},
+			{gp.Earn, "player_2", "", other},
+		}
+		for i, call := range calls {
+			reason := "match_reward"
+			if err := call.do(call.player, "gems", float64(i+1), reason, &gameplay.ResourceOptions{
+				Progression: call.progression, SessionID: call.session,
+			}); err != nil {
+				t.Fatalf("call %d: %v", i, err)
+			}
+		}
+		if err := match.Finish(gameplay.ResultSuccess, nil); err != nil {
+			t.Fatal(err)
+		}
+		close(gate)
+		ctx, cancel := deadline(time.Minute)
+		defer cancel()
+		if err := gp.Close(ctx); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		resources := 0
+		for _, ev := range ingest.delivered() {
+			want := calls[0]
+			if ev.EventName == "economy_tx" {
+				amount, _ := ev.Props["amount"].(float64)
+				want = calls[int(amount)-1]
+				resources++
+			}
+			if ev.UserID != want.player || ev.SessionID != want.session || ev.Props["progression_id"] != match.ID() {
+				t.Fatalf("%s %v went out for %s in %q, want %s in %q", ev.EventName, ev.Props["amount"], ev.UserID, ev.SessionID, want.player, want.session)
+			}
+		}
+		if resources != len(calls) {
+			t.Fatalf("%d resource events arrived, want %d", resources, len(calls))
 		}
 	})
 }

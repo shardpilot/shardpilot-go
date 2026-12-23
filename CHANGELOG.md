@@ -43,6 +43,11 @@
 
 ### Fixed
 
+- A batch never carries one `event_id` twice. An event that repeats the ID of
+  one still held for the same batch, such as a purchase that is reported twice,
+  is answered as accepted, not sent again, and counted in `Stats.Duplicates`.
+  Before, the ingest service refused the request and every event in it was lost.
+
 - Retry event batches and queued consent receipts after HTTP `404` or `421`
   when the response has no ShardPilot error code. The original event IDs and
   existing retry limits still apply. A typed `404` or `421` remains terminal.

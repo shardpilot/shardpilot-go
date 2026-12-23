@@ -16,7 +16,10 @@ type Stats struct {
 	UnparsedConsentResponses uint64
 	Accepted                 uint64
 	Rejected                 uint64
-	Duplicates               uint64
+	// Duplicates counts events answered as already taken: by the ingest
+	// service, and by this client when an event repeats the ID of one it still
+	// holds for the same batch. Such a repeat is not sent.
+	Duplicates uint64
 	// ByStatus is the cumulative count of per-event ingest outcomes folded
 	// from the events[] list of every batch response, keyed by status. Every
 	// reported status is counted, including accepted/rejected/duplicate; the

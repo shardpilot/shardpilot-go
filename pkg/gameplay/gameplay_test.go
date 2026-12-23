@@ -24,6 +24,7 @@ type capturedWireEvent struct {
 	SchemaVersion int            `json:"schema_version"`
 	Source        string         `json:"source"`
 	UserID        string         `json:"user_id"`
+	SessionID     string         `json:"session_id"`
 	Props         map[string]any `json:"props"`
 }
 
@@ -1120,6 +1121,35 @@ func TestProgressionEmptiedByDenialCannotBeNamedLater(t *testing.T) {
 	}
 	if evs := h.flushAndDrain(); len(evs) != 0 {
 		t.Fatalf("progressions emptied by a denial sent %+v", evs)
+	}
+}
+
+// A round that ended before the denial is as empty as an open one: it must not
+// come back, neither under the denial nor after a later yes.
+func TestRoundFinishedBeforeADenialStaysClosed(t *testing.T) {
+	t.Parallel()
+	h := newGameplayHarness(t)
+	round := h.gp.StartProgression("player", "round", "one", nil)
+	if err := round.Finish(gameplay.ResultFailure, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = h.flushAndDrain()
+	for _, granted := range []bool{false, true} {
+		if _, err := h.core.SetConsent(granted); err != nil {
+			t.Fatal(err)
+		}
+		if err := round.Reopen(); gameplay.ErrorCode(err) != "consent_denied" {
+			t.Fatalf("Reopen with consent %v = %v, want consent_denied", granted, err)
+		}
+		if err := round.Finish(gameplay.ResultSuccess, nil); gameplay.ErrorCode(err) != "consent_denied" {
+			t.Fatalf("Finish with consent %v = %v, want consent_denied", granted, err)
+		}
+		if !round.Ended() || round.Continues() != 0 {
+			t.Fatalf("consent %v: ended=%v continues=%d, want the round closed as it was", granted, round.Ended(), round.Continues())
+		}
+	}
+	if evs := h.flushAndDrain(); len(evs) != 0 {
+		t.Fatalf("the closed round sent %+v", evs)
 	}
 }
 

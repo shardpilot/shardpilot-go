@@ -414,7 +414,9 @@ Facts that keep integrations correct:
   the batch is rejected.
 - **Event IDs and timestamps are stamped once at intake** (`Event.ID`
   auto-generated when empty), so a retried batch is de-duplicated by the
-  server instead of double-counted.
+  server instead of double-counted. A batch never carries one ID twice: a
+  repeat of an event the client still holds is answered as accepted, not sent,
+  and counted in `Stats.Duplicates`.
 - **A permanent (non-retryable 4xx) failure drops the whole batch** — e.g.
   one invalid event takes down its batch.
 - **Only queued publishes are retried.** The background flush worker retains

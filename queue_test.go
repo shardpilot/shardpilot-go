@@ -170,6 +170,27 @@ func TestAdmissionAfterAnEarlierEvent(t *testing.T) {
 	}
 }
 
+// The worker drains the queue without the intake lock, so an event may come to
+// wait while a drain is under way. It must not stay behind the emptied queue.
+func TestEventThatWaitsDuringADrainIsNotStranded(t *testing.T) {
+	queue := newBoundedQueue(1)
+	for range 2 {
+		queue.enqueueOrWait(Event{Name: "drained"})
+	}
+	joined := false
+	drained := queue.drainAllVisit(func(Event) {
+		if !joined {
+			joined = true
+			if ticket, ok := queue.enqueueOrWait(Event{Name: "new"}); !ok || ticket == 0 {
+				t.Fatalf("the new event got ticket %d (%v), want it to wait", ticket, ok)
+			}
+		}
+	})
+	if event, ok := queue.receive(); drained != 2 || !ok || event.Name != "new" {
+		t.Fatalf("drained %d events, then received %q (%v), want 2 and the new event", drained, event.Name, ok)
+	}
+}
+
 // A client that closes against an endpoint that is down keeps or reports its
 // waiting events like the queued ones.
 func TestWaitingEventsJoinTheCloseRemnant(t *testing.T) {

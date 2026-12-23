@@ -2631,6 +2631,7 @@ func (c *Client) resendSpooledChunks(deferUntil *time.Time, backoffAttempt *int)
 			return true
 		}
 		if isPermanentPublishError(err) {
+			c.noteTerminalLoss(err)
 			removed, ackPersistFailed := s.ack(spoolEntryIDs(chunk))
 			if len(removed) > 0 {
 				c.notifySpoolDeadLetter(SpoolDropTerminal, removed)
@@ -2755,6 +2756,7 @@ func (c *Client) flushSpooledChunks(ctx context.Context, backoffAttempt *int) (f
 			s.requeueResend(chunk)
 			return err
 		}
+		c.noteTerminalLoss(err)
 		removed, ackPersistFailed := s.ack(spoolEntryIDs(chunk))
 		if len(removed) > 0 {
 			c.notifySpoolDeadLetter(SpoolDropTerminal, removed)

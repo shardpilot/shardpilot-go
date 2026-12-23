@@ -2638,14 +2638,18 @@ func (c *Client) recordUnspooledCloseRemnant(gateRefused int, mirrored []string,
 	c.closeDiscardedEvents.Add(uint64(discarded))
 }
 
-// closeDiscardVerdict folds the permanent discarded-events record into a
-// Close verdict; nil-in nil-out when nothing was discarded. IDEMPOTENT: a
-// verdict already carrying ErrEventsDiscarded passes through unchanged, so
+// closeDiscardVerdict folds the permanent record of lost events into a Close
+// verdict: the first terminal loss of a repeating close (Client.closeLoss) and
+// the discarded events; nil-in nil-out when there is neither. IDEMPOTENT: a
+// verdict that already carries them passes through unchanged, so
 // the fold is re-applied safely on every cached-close return — a Close
 // whose context expired before the worker's stop path finished counting can
 // cache its verdict BEFORE the discard lands, and later Close calls must
 // still report the loss.
 func (c *Client) closeDiscardVerdict(err error) error {
+	if loss := c.closeLoss.Load(); loss != nil && !errors.Is(err, *loss) {
+		err = errors.Join(*loss, err)
+	}
 	discarded := c.closeDiscardedEvents.Load()
 	if discarded == 0 || errors.Is(err, ErrEventsDiscarded) {
 		return err

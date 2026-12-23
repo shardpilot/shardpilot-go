@@ -274,6 +274,13 @@ type Client struct {
 	// as a clean teardown.
 	closeDiscardedEvents atomic.Uint64
 
+	// closeLoss is the first failure that cost accepted events for good since a
+	// repeating close began (closeRepeats; see shutdown). The attempts that
+	// follow it say nothing about those events, so closeDiscardVerdict folds it
+	// into every Close verdict.
+	closeRepeats atomic.Bool
+	closeLoss    atomic.Pointer[error]
+
 	// consentRecordApplyMu serializes every consent-record disk write under
 	// the floor: a decision's own disk section (already serial through the
 	// ticket turn) BLOCK-locks it, while an owed-record retry at a dispatch
@@ -691,6 +698,9 @@ func (c *Client) Close(ctx context.Context) error {
 // the caller keeps what was accepted for a call that has time to send it.
 func (c *Client) shutdown(ctx context.Context, retry bool) error {
 	c.lifecycleMu.Lock()
+	if retry {
+		c.closeRepeats.Store(true)
+	}
 	c.closed.Store(true)
 	c.lifecycleMu.Unlock()
 
@@ -741,6 +751,15 @@ func (c *Client) waitForConsentDecisions(ctx context.Context) error {
 		return nil
 	case <-contextDone(ctx):
 		return contextCause(ctx)
+	}
+}
+
+// noteTerminalLoss remembers the first failure that cost accepted events for
+// good while a repeating close runs, whichever attempt met it: one of its own
+// flushes or one of the worker's in between.
+func (c *Client) noteTerminalLoss(err error) {
+	if c.closeRepeats.Load() {
+		c.closeLoss.CompareAndSwap(nil, &err)
 	}
 }
 
@@ -1657,6 +1676,37 @@ func (c *Client) admitReceivedEvent(batch []Event, event Event, seenEpoch *uint6
 		c.stats.dropped.Add(1)
 		return batch
 	}
+	return c.joinBatch(batch, event)
+}
+
+// joinBatch adds an event to a batch, which never holds one ID twice: the
+// ingest service refuses such a request whole, with every other event in it.
+//
+// An ID names one event. A host that repeats it, as the retry of a purchase
+// does, means the event it handed over before, so the repeat gets the answer the
+// service gives for one it already took: the call was accepted, nothing more is
+// sent, and Stats.Duplicates counts it. The held copy keeps its bytes, which an
+// earlier attempt may have delivered, and takes over the delivery window of the
+// repeat, so that an accepted repeat is worth as much as a call of its own.
+//
+// A held copy without a JSON form does not count: the build drops it, and the
+// repeat is sent.
+func (c *Client) joinBatch(batch []Event, event Event) []Event {
+	for i := range batch {
+		held := &batch[i]
+		if held.ID != event.ID || held.encoded == nil {
+			continue
+		}
+		held.delivery = event.delivery
+		// The bytes of an earlier attempt carry the window too.
+		for j := range c.retainedRequest.Events {
+			if retained := &c.retainedRequest.Events[j]; retained.EventID == event.ID {
+				retained.delivery = event.delivery
+			}
+		}
+		c.stats.duplicates.Add(1)
+		return batch
+	}
 	return append(batch, event)
 }
 
@@ -1848,6 +1898,7 @@ func (c *Client) flushAvailable(ctx context.Context, batch []Event, seenConsentE
 				}
 				c.spoolSettleTerminal(request)
 				c.stats.dropped.Add(uint64(len(batch)))
+				c.noteTerminalLoss(err)
 				batch = batch[:0]
 				c.retainedRequest = batchRequest{}
 			} else {
@@ -1980,6 +2031,7 @@ func (c *Client) publishWorkerBatch(batch []Event, seenConsentEpoch *uint64, def
 			// launch.
 			c.spoolSettleTerminal(request)
 			c.stats.dropped.Add(uint64(len(batch)))
+			c.noteTerminalLoss(err)
 			c.retainedRequest = batchRequest{}
 			return batch[:0]
 		}
@@ -2053,6 +2105,7 @@ func (c *Client) settlePoisonedEvents(poisoned []poisonedEvent) {
 	}
 	c.stats.dropped.Add(uint64(len(poisoned)))
 	c.stats.recordFailure(poisoned[0].err)
+	c.noteTerminalLoss(poisoned[0].err)
 	ids := make([]string, 0, len(poisoned))
 	for _, poison := range poisoned {
 		ids = append(ids, poison.id)

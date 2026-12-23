@@ -110,7 +110,8 @@ func (c *Client) Flush(ctx context.Context) error {
 // refused connection, is repeated for as long as ctx's deadline allows, at the
 // pace the server asks for with Retry-After. Without a deadline the first such
 // failure ends the attempts, so pass a context that has one. An error means
-// that accepted events may not have been delivered.
+// that accepted events may not have been delivered: a batch that was refused for
+// good is reported even when the later attempts succeed.
 //
 // A ctx that has already ended only stops new events. Call Close again with a
 // live one to send the accepted events and stop the client.
@@ -205,36 +206,32 @@ func isFiniteBounded(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0) && math.Abs(v) <= maxFiniteNumber
 }
 
-func validateCustomProps(props map[string]any) error {
-	for k := range props {
-		if strings.HasPrefix(k, reservedPrefix) {
-			return fmt.Errorf("%w: key %q", ErrReservedPropPrefix, k)
+// encodeProps returns the caller's own properties as an event carries them, with
+// room for extra typed keys, or the reason to refuse them.
+//
+// It is the only place that runs the JSON form of a caller's value, and no lock of
+// this package may be held around it: a MarshalJSON can read the progression, or
+// take a lock that the game holds while it calls the progression. The event gets
+// the resulting bytes, so a value that has no JSON form (NaN, a channel, a cycle)
+// refuses the call instead of losing an event that was accepted.
+func encodeProps(props map[string]any, extra int) (map[string]any, error) {
+	for key := range props {
+		if strings.HasPrefix(key, reservedPrefix) {
+			return nil, fmt.Errorf("%w: key %q", ErrReservedPropPrefix, key)
 		}
 	}
-	for k, v := range props {
-		if err := encodable(v); err != nil {
-			return fmt.Errorf("%w: key %q: %v", ErrInvalidProps, k, err)
+	out := make(map[string]any, len(props)+extra)
+	for key, value := range props {
+		switch value.(type) {
+		case nil, bool, string, int, int32, int64:
+			out[key] = value
+			continue
 		}
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return nil, fmt.Errorf("%w: key %q: %v", ErrInvalidProps, key, err)
+		}
+		out[key] = json.RawMessage(raw)
 	}
-	return nil
-}
-
-// encodable reports why v has no JSON form (NaN, a channel, a cycle). The core
-// admits such a value and drops its event later, when the batch is built: a call
-// that answered with success would send nothing.
-func encodable(v any) error {
-	switch v.(type) {
-	case nil, bool, string, int, int32, int64:
-		return nil
-	}
-	_, err := json.Marshal(v)
-	return err
-}
-
-func copyProps(in map[string]any, extraCap int) map[string]any {
-	out := make(map[string]any, len(in)+extraCap)
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
+	return out, nil
 }

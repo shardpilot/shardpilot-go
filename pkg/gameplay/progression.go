@@ -292,7 +292,8 @@ func (c *Client) StartProgression(player, kind, name string, opts *StartOptions)
 	if err != nil {
 		return refusedProgression(err)
 	}
-	if err := validateCustomProps(cfg.Props); err != nil {
+	props, err := encodeProps(cfg.Props, 7)
+	if err != nil {
 		return refusedProgression(err)
 	}
 
@@ -317,7 +318,6 @@ func (c *Client) StartProgression(player, kind, name string, opts *StartOptions)
 		p.attempt = *cfg.Attempt
 	}
 
-	props := copyProps(cfg.Props, 7)
 	p.stampStartProps(props)
 	delete(props, "late")
 
@@ -447,7 +447,9 @@ func (p *Progression) Finish(result Result, opts *FinishOptions) error {
 	if cfg.DurationMS != nil && *cfg.DurationMS < 0 {
 		return fmt.Errorf("%w: got %d", ErrInvalidDurationMS, *cfg.DurationMS)
 	}
-	if err := validateCustomProps(cfg.Props); err != nil {
+	// Before the lock: see encodeProps.
+	props, err := encodeProps(cfg.Props, 12)
+	if err != nil {
 		return err
 	}
 
@@ -467,7 +469,6 @@ func (p *Progression) Finish(result Result, opts *FinishOptions) error {
 		durationMS = *cfg.DurationMS
 	}
 
-	props := copyProps(cfg.Props, 12)
 	p.stampStartProps(props)
 	props["result"] = string(result)
 	props["duration_ms"] = durationMS

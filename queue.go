@@ -139,6 +139,9 @@ func (q *boundedQueue) drainAllVisit(visit func(Event)) int {
 			}
 			count++
 		default:
+			// An event may have come to wait meanwhile, when the caller does not
+			// hold the intake lock.
+			q.admitWaiting()
 			return count
 		}
 	}

@@ -118,11 +118,10 @@ func (c *Client) recordResource(direction shardpilot.EconomyDirection, player, r
 	if matchScoped && progID == "" {
 		return fmt.Errorf("%w: reason %q requires a progression", ErrInvalidProgression, trimmedReason)
 	}
-	if err := validateCustomProps(cfg.Props); err != nil {
+	props, err := encodeProps(cfg.Props, 9)
+	if err != nil {
 		return err
 	}
-
-	props := copyProps(cfg.Props, 9)
 	props["direction"] = string(direction)
 	props["currency_type"] = trimmedResource
 	props["amount"] = int64(amount)
