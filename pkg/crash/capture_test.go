@@ -45,7 +45,7 @@ func newCaptureClient(t *testing.T, url, source string) *crash.Client {
 	client, err := crash.NewClient(crash.ClientOptions{
 		CrashURL:       url,
 		CrashKey:       "workspace-api-key-test",
-		App:            crash.AppInfo{Key: "fortress-fury"},
+		App:            crash.AppInfo{Key: "demo-game"},
 		CrashComponent: source,
 		Logger:         testLogger{t},
 	})
@@ -92,8 +92,8 @@ func TestRecoverCapturesPanicOriginAndRepanics(t *testing.T) {
 	if received.Source != "main-server" {
 		t.Fatalf("source = %q, want main-server (stamped from ClientOptions)", received.Source)
 	}
-	if received.App.Key != "fortress-fury" {
-		t.Fatalf("app.key = %q, want fortress-fury (stamped from ClientOptions)", received.App.Key)
+	if received.App.Key != "demo-game" {
+		t.Fatalf("app.key = %q, want demo-game (stamped from ClientOptions)", received.App.Key)
 	}
 	if len(received.Modules) != 0 {
 		t.Fatalf("a pre-symbolicated Go crash carries 0 native modules, got %d", len(received.Modules))
