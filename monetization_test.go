@@ -153,6 +153,12 @@ func TestTrackPurchaseOmitsOptionalFieldsLeftEmpty(t *testing.T) {
 	if _, present := props["quantity"]; present {
 		t.Fatalf("props.quantity is present (%v); a zero Quantity must write nothing, not 0", props["quantity"])
 	}
+	if _, present := props["transaction_id"]; present {
+		t.Fatalf("props.transaction_id is present (%v); an empty TransactionID must write nothing", props["transaction_id"])
+	}
+	if _, present := props["store"]; present {
+		t.Fatalf("props.store is present (%v); an empty Store must write nothing", props["store"])
+	}
 	if len(props) != 3 {
 		t.Fatalf("props = %v, want exactly the three required keys", props)
 	}
@@ -288,5 +294,35 @@ func TestTrackPurchaseUpperCasesTheCurrency(t *testing.T) {
 	props := receiveEnvelope(t, envelopes)["props"].(map[string]any)
 	if got := props["currency"]; got != "USD" {
 		t.Fatalf("props.currency = %v, want the provider-native usd upper-cased to USD", got)
+	}
+}
+
+func TestTrackPurchaseCarriesTypedTransactionIDAndStore(t *testing.T) {
+	server, envelopes, _ := newPurchaseCaptureServer(t)
+	client := newTestClient(t, server.URL)
+
+	err := client.TrackPurchase(context.Background(), Purchase{
+		UserID:        "user-1042",
+		Product:       "starter_pack",
+		Amount:        4.99,
+		Currency:      "EUR",
+		TransactionID: " GPA.1234-5678-9012-34567 ",
+		SKU:           "com.example.starter_pack",
+		Quantity:      1,
+		Store:         " google_play ",
+		Props: map[string]any{
+			"transaction_id": "spoofed_tx",
+			"store":          "spoofed_store",
+		},
+	})
+	if err != nil {
+		t.Fatalf("TrackPurchase: %v", err)
+	}
+	props := receiveEnvelope(t, envelopes)["props"].(map[string]any)
+	if got := props["transaction_id"]; got != "GPA.1234-5678-9012-34567" {
+		t.Fatalf("props.transaction_id = %v, want trimmed typed value", got)
+	}
+	if got := props["store"]; got != "google_play" {
+		t.Fatalf("props.store = %v, want trimmed typed value", got)
 	}
 }

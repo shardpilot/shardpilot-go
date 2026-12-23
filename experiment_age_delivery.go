@@ -103,7 +103,7 @@ func (c *Client) rejoinAgeHeld(batch, held []Event) []Event {
 			c.stats.dropped.Add(1)
 			continue
 		}
-		batch = append(batch, event)
+		batch = c.joinBatch(batch, event)
 	}
 	return batch
 }

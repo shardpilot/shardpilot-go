@@ -204,6 +204,7 @@ func (c *Client) settleExpiredAnalytics(entries []spoolEntry) {
 		}
 	}
 	c.stats.dropped.Add(uint64(c.recordSpoolExpired(entries)))
+	c.noteTerminalLoss(errAnalyticsRetryExpired)
 }
 
 func (c *Client) expireBuiltBatch(request batchRequest, batch []Event) (batchRequest, []Event) {

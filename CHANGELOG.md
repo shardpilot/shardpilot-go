@@ -4,6 +4,19 @@
 
 ### Added
 
+- Optional Gameplay Layer package (`github.com/shardpilot/shardpilot-go/pkg/gameplay`)
+  for Go game servers (`SourceBackend`): per-player stateful `Progression` handles
+  (`StartProgression`, `RestoreProgression`, `Finish`, `Reopen`, `ID`,
+  `ElapsedMS`) emitting `progression_start` / `progression_end` v2, immediate
+  server-authoritative resource transactions (`Earn`, `Spend`) emitting
+  `economy_tx` v2, verified against `conformance/gameplay-v1.json`. When a call
+  returns without an error, its event is sent: a start waits for room in a full
+  queue, and `gameplay.Client.Close` repeats failed deliveries until its
+  deadline. A consent denial empties open progressions for good. See
+  [Gameplay layer](REFERENCE.md#gameplay-layer).
+- Optional typed `TransactionID` and `Store` fields on `shardpilot.Purchase`
+  (written to `props.transaction_id` and `props.store` when set) and
+  `Client.Source()` accessor.
 - A backend can forward a categorical observation with `FeedbackSender.Send`
   when its feedback endpoint and dedicated service key are enabled.
   See [Forward feedback from a trusted backend](./docs/feedback.md).
@@ -29,6 +42,11 @@
   without changing live consent state while retained denials occupy every slot.
 
 ### Fixed
+
+- A batch never carries one `event_id` twice. An event that repeats the ID of
+  one still held for the same batch, such as a purchase that is reported twice,
+  is answered as accepted, not sent again, and counted in `Stats.Duplicates`.
+  Before, the ingest service refused the request and every event in it was lost.
 
 - Retry event batches and queued consent receipts after HTTP `404` or `421`
   when the response has no ShardPilot error code. The original event IDs and

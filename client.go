@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/shardpilot/shardpilot-go/internal/corehook"
 )
 
 type Client struct {
@@ -271,6 +273,13 @@ type Client struct {
 	// ErrEventsDiscarded on every Close call, so the loss can never read
 	// as a clean teardown.
 	closeDiscardedEvents atomic.Uint64
+
+	// closeLoss is the first failure that cost accepted events for good since a
+	// repeating close began (closeRepeats; see shutdown). The attempts that
+	// follow it say nothing about those events, so closeDiscardVerdict folds it
+	// into every Close verdict.
+	closeRepeats atomic.Bool
+	closeLoss    atomic.Pointer[error]
 
 	// consentRecordApplyMu serializes every consent-record disk write under
 	// the floor: a decision's own disk section (already serial through the
@@ -581,6 +590,14 @@ func (c *Client) Track(ctx context.Context, event Event) error {
 }
 
 func (c *Client) Enqueue(event Event) error {
+	_, err := c.admit(event, corehook.Admission{})
+	return err
+}
+
+// admit is Enqueue plus what an optional package may ask for beyond it (see
+// corehook.Admission).
+func (c *Client) admit(event Event, admission corehook.Admission) (corehook.Receipt, error) {
+	var receipt corehook.Receipt
 	// Prepare and encode before taking lifecycleMu, the lock a denial takes:
 	// the size precheck marshals the caller's payload, which can be large.
 	// The result is reported below, after the usual refusals in their order.
@@ -589,40 +606,41 @@ func (c *Client) Enqueue(event Event) error {
 	defer c.lifecycleMu.Unlock()
 
 	if c.closed.Load() {
-		return ErrClosed
+		return receipt, ErrClosed
 	}
-	if c.consentDenied() {
+	epoch, after := c.consentEpoch.Load(), admission.After
+	if c.consentDenied() || (after != nil && after.Epoch != epoch) {
 		c.stats.dropped.Add(1)
-		return ErrConsentDenied
+		return receipt, ErrConsentDenied
 	}
 	if c.consentFloorEnabled() && c.consentUndecided() {
 		// Consent-first floor: nothing is even queued for an undecided
 		// actor. The dispatch gate, by contrast, never blocks intake — a
 		// parked grant receipt holds the worker's BATCH leg, not Enqueue.
 		c.stats.dropped.Add(1)
-		return ErrConsentUnknown
+		return receipt, ErrConsentUnknown
 	}
 	if c.consentFloorEnabled() && c.consentFloorActorMismatch(event) {
 		// Same actor contract as Track: the floor's decision covers the
 		// configured identity only, so an override to a different effective
 		// actor is refused at intake rather than queued for transmission.
 		c.stats.dropped.Add(1)
-		return ErrConsentActorMismatch
+		return receipt, ErrConsentActorMismatch
 	}
 	if err := c.validateHostEventName(event.Name); err != nil {
-		return err
+		return receipt, err
 	}
 	if _, err := c.validateHostEventID(event.ID); err != nil {
-		return err
+		return receipt, err
 	}
 	if err := c.validateHostSchemaVersion(staged.SchemaVersion); err != nil {
-		return err
+		return receipt, err
 	}
 	if errors.Is(stageErr, ErrEventTooLarge) {
-		return c.refuseOversizeEvent()
+		return receipt, c.refuseOversizeEvent()
 	}
 	if stageErr != nil {
-		return stageErr
+		return receipt, stageErr
 	}
 	event = staged
 	// The intake stamp: the denial generation this admission happened
@@ -630,13 +648,21 @@ func (c *Client) Enqueue(event Event) error {
 	// half takes to bump the epoch and drain the queue — so the stamp is
 	// exact: an event admitted here is fully enqueued before any later
 	// denial starts, and its stamp provably predates that denial's bump.
-	event.intakeConsentEpoch = c.consentEpoch.Load()
-	if !c.queue.enqueue(event) {
+	event.intakeConsentEpoch = epoch
+	receipt.Epoch = epoch
+	admitted := false
+	switch {
+	case admission.Wait:
+		receipt.Ticket, admitted = c.queue.enqueueOrWait(event)
+	case after == nil || !c.queue.stillWaits(after.Ticket):
+		admitted = c.queue.enqueue(event)
+	}
+	if !admitted {
 		c.stats.dropped.Add(1)
-		return ErrQueueFull
+		return receipt, ErrQueueFull
 	}
 	c.stats.enqueued.Add(1)
-	return nil
+	return receipt, nil
 }
 
 // Flush drains queued work. Parsed 202 responses return nil even when individual
@@ -664,17 +690,30 @@ func (c *Client) Flush(ctx context.Context) error {
 }
 
 func (c *Client) Close(ctx context.Context) error {
+	return c.shutdown(ctx, false)
+}
+
+// shutdown is Close. With retry, which is corehook.Close, the final flush is
+// repeated (see finalFlush), and a context that has already ended stops nothing:
+// the caller keeps what was accepted for a call that has time to send it.
+func (c *Client) shutdown(ctx context.Context, retry bool) error {
 	c.lifecycleMu.Lock()
+	if retry {
+		c.closeRepeats.Store(true)
+	}
 	c.closed.Store(true)
 	c.lifecycleMu.Unlock()
 
+	if retry && ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err := c.waitForTracks(ctx); err != nil {
 		return err
 	}
 	if err := c.waitForConsentDecisions(ctx); err != nil {
 		return err
 	}
-	return c.finishClose(ctx)
+	return c.finishClose(ctx, retry)
 }
 
 func (c *Client) waitForTracks(ctx context.Context) error {
@@ -715,7 +754,65 @@ func (c *Client) waitForConsentDecisions(ctx context.Context) error {
 	}
 }
 
-func (c *Client) finishClose(ctx context.Context) error {
+// noteTerminalLoss remembers the first failure that cost accepted events for
+// good while a repeating close runs, whichever attempt met it: one of its own
+// flushes or one of the worker's in between.
+func (c *Client) noteTerminalLoss(err error) {
+	if c.closeRepeats.Load() {
+		c.closeLoss.CompareAndSwap(nil, &err)
+	}
+}
+
+// finalFlush is the flush a close ends with. With retry, a failure that another
+// attempt can cure is followed by that attempt, paced like the worker's own: at
+// the server's Retry-After, else on the backoff schedule, sooner when the
+// deadline is near. A wait the deadline has no room for ends it, and so does the
+// first failure when ctx has no deadline: an endpoint that stays down must not
+// hold the caller forever.
+func (c *Client) finalFlush(ctx context.Context, retry bool) error {
+	for attempt := 1; ; attempt++ {
+		err := c.Flush(ctx)
+		if err == nil || !retry || isPermanentPublishError(err) ||
+			errors.Is(err, ErrClosed) || errors.Is(err, errExperimentAgePending) {
+			return err
+		}
+		wait, ok := c.finalFlushWait(ctx, err, attempt)
+		if !ok {
+			return err
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		}
+	}
+}
+
+// finalFlushWait is how long finalFlush waits before it tries again after err,
+// and whether ctx leaves room for that.
+func (c *Client) finalFlushWait(ctx context.Context, err error, attempt int) (time.Duration, bool) {
+	if ctx == nil || ctx.Err() != nil {
+		return 0, false
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0, false
+	}
+	remaining := time.Until(deadline)
+	var statusErr *HTTPStatusError
+	var wait time.Duration
+	if errors.As(err, &statusErr) && statusErr.retryAfterPresent {
+		wait = statusErr.RetryAfter
+	} else {
+		wait = min(c.backoffDelay(attempt), remaining/2)
+	}
+	wait = max(wait, minRetryNowSpacing)
+	return wait, wait < remaining
+}
+
+func (c *Client) finishClose(ctx context.Context, retry bool) error {
 	c.closeMu.Lock()
 	if c.closeInFlight {
 		done := c.closeDone
@@ -728,7 +825,7 @@ func (c *Client) finishClose(ctx context.Context) error {
 			if expired {
 				// That deadline was the other caller's: wait for the
 				// teardown within this caller's own context instead.
-				return c.finishClose(ctx)
+				return c.finishClose(ctx, retry)
 			}
 			// Re-fold LATE discards (idempotent): the close that cached this
 			// verdict may have abandoned the worker on its own context
@@ -804,7 +901,7 @@ func (c *Client) finishClose(ctx context.Context) error {
 		c.expLaneCancel()
 	}
 	c.closeExperimentPreFlush(ctx)
-	err := c.Flush(ctx)
+	err := c.finalFlush(ctx, retry)
 	expired := false
 	// The flush freed queue room: owed exposure facts drain in a
 	// sweep-then-flush LOOP until nothing is owed or a pass makes no
@@ -895,6 +992,15 @@ func (c *Client) finishClose(ctx context.Context) error {
 
 func (c *Client) Snapshot() Stats {
 	return c.stats.snapshot()
+}
+
+// Source returns the configured event source (SourceClient, SourceServer, or
+// SourceBackend), or "" on a nil client.
+func (c *Client) Source() Source {
+	if c == nil {
+		return ""
+	}
+	return c.cfg.Source
 }
 
 func (c *Client) run() {
@@ -1043,6 +1149,7 @@ func (c *Client) run() {
 		}
 		select {
 		case event := <-queueEvents:
+			c.queue.admitWaiting()
 			// Withdrawal may have completed while select was waiting. Check
 			// before admitting a fresh event, which would look like held work.
 			reconcileSpoolWithdrawal()
@@ -1569,6 +1676,37 @@ func (c *Client) admitReceivedEvent(batch []Event, event Event, seenEpoch *uint6
 		c.stats.dropped.Add(1)
 		return batch
 	}
+	return c.joinBatch(batch, event)
+}
+
+// joinBatch adds an event to a batch, which never holds one ID twice: the
+// ingest service refuses such a request whole, with every other event in it.
+//
+// An ID names one event. A host that repeats it, as the retry of a purchase
+// does, means the event it handed over before, so the repeat gets the answer the
+// service gives for one it already took: the call was accepted, nothing more is
+// sent, and Stats.Duplicates counts it. The held copy keeps its bytes, which an
+// earlier attempt may have delivered, and takes over the delivery window of the
+// repeat, so that an accepted repeat is worth as much as a call of its own.
+//
+// A held copy without a JSON form does not count: the build drops it, and the
+// repeat is sent.
+func (c *Client) joinBatch(batch []Event, event Event) []Event {
+	for i := range batch {
+		held := &batch[i]
+		if held.ID != event.ID || held.encoded == nil {
+			continue
+		}
+		held.delivery = event.delivery
+		// The bytes of an earlier attempt carry the window too.
+		for j := range c.retainedRequest.Events {
+			if retained := &c.retainedRequest.Events[j]; retained.EventID == event.ID {
+				retained.delivery = event.delivery
+			}
+		}
+		c.stats.duplicates.Add(1)
+		return batch
+	}
 	return append(batch, event)
 }
 
@@ -1606,15 +1744,14 @@ func (c *Client) publishExpPipelineLow(batch []Event) {
 func (c *Client) drainQueueAdmitted(batch []Event, seenEpoch *uint64, backoffAttempt *int) []Event {
 	batch = c.dropBatchOnConsentEpoch(batch, seenEpoch, backoffAttempt)
 	for len(batch) < c.cfg.BatchSize {
-		select {
-		case event := <-c.queue.ch:
-			if c.drainReceiveSeam != nil {
-				c.drainReceiveSeam(event)
-			}
-			batch = c.admitReceivedEvent(batch, event, seenEpoch, backoffAttempt)
-		default:
+		event, ok := c.queue.receive()
+		if !ok {
 			return batch
 		}
+		if c.drainReceiveSeam != nil {
+			c.drainReceiveSeam(event)
+		}
+		batch = c.admitReceivedEvent(batch, event, seenEpoch, backoffAttempt)
 	}
 	return batch
 }
@@ -1761,6 +1898,7 @@ func (c *Client) flushAvailable(ctx context.Context, batch []Event, seenConsentE
 				}
 				c.spoolSettleTerminal(request)
 				c.stats.dropped.Add(uint64(len(batch)))
+				c.noteTerminalLoss(err)
 				batch = batch[:0]
 				c.retainedRequest = batchRequest{}
 			} else {
@@ -1893,6 +2031,7 @@ func (c *Client) publishWorkerBatch(batch []Event, seenConsentEpoch *uint64, def
 			// launch.
 			c.spoolSettleTerminal(request)
 			c.stats.dropped.Add(uint64(len(batch)))
+			c.noteTerminalLoss(err)
 			c.retainedRequest = batchRequest{}
 			return batch[:0]
 		}
@@ -1966,6 +2105,7 @@ func (c *Client) settlePoisonedEvents(poisoned []poisonedEvent) {
 	}
 	c.stats.dropped.Add(uint64(len(poisoned)))
 	c.stats.recordFailure(poisoned[0].err)
+	c.noteTerminalLoss(poisoned[0].err)
 	ids := make([]string, 0, len(poisoned))
 	for _, poison := range poisoned {
 		ids = append(ids, poison.id)

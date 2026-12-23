@@ -59,8 +59,9 @@ go get github.com/shardpilot/shardpilot-go@v0.12.0
 ```
 
 - Requires **Go 1.25+** at the pinned tag.
-- Three import paths:
-  - `github.com/shardpilot/shardpilot-go` — analytics (package `shardpilot`);
+- Four import paths:
+  - `github.com/shardpilot/shardpilot-go` — core analytics, consent, Remote Config (package `shardpilot`);
+  - `github.com/shardpilot/shardpilot-go/pkg/gameplay` — optional Gameplay Layer for game servers: per-player `Progression` handles and `Earn`/`Spend` resources (package `gameplay`);
   - `github.com/shardpilot/shardpilot-go/pkg/crash` — crash reporting
     (package `crash`);
   - `github.com/shardpilot/shardpilot-go/pkg/consentpolicy` — fail-closed plan validation (no plan is used in this release).
@@ -305,17 +306,65 @@ while consent is unknown. This server-side SDK does the inverse:
 
 ## Sending analytics events
 
+### Optional Gameplay Layer (`pkg/gameplay`)
+
+When instrumenting a Go game server, wrap a `SourceBackend` core client with
+`gp := gameplay.New(client)`. On shutdown call `gp.Close(ctx)` in place of
+`client.Close(ctx)`, with a context that has a deadline: it repeats failed
+deliveries until then. Every call
+takes the player ID as its first argument, and callers own the returned
+`*gameplay.Progression` handles (for example, eight handles for an eight-player
+match). Existing typed helpers (`TrackPurchase`, `EnqueuePurchase`,
+`TrackEconomyTx`, `EnqueueEconomyTx`, `Track`, `Enqueue`) keep their exact wire
+bytes unchanged.
+
+```go
+import (
+    "github.com/shardpilot/shardpilot-go"
+    "github.com/shardpilot/shardpilot-go/pkg/gameplay"
+)
+
+gp := gameplay.New(client)
+
+// StartProgression never returns nil; check p.Valid() / p.Err().
+// kind must match ^[a-z_]{1,40}$ (no digits).
+match := gp.StartProgression(playerID, "match", "arena_eight", &gameplay.StartOptions{
+    Mode: "ranked",
+    UUID: matchUUID, // optional non-nil RFC UUID; auto-generated UUIDv7 if omitted
+})
+
+// Server resources emit economy_tx v2 immediately (whole-number amount >= 1, no count).
+// match_reward and tower_upgrade require a progression and set both progression_id and match_id.
+err = gp.Earn(playerID, "gems", 5, "match_reward", &gameplay.ResourceOptions{
+    BalanceAfter: gameplay.Float64(45),
+    Progression:  match,
+})
+
+// Single terminal method with explicit Result (no default):
+// ResultSuccess, ResultFailure, ResultDraw, ResultAbandoned, or ResultEnded.
+// Call match.Reopen() to continue the same attempt (pauses elapsed time while closed).
+err = match.Finish(gameplay.ResultSuccess, &gameplay.FinishOptions{
+    Score: gameplay.Float64(8),
+    Props: map[string]any{"placement": 1}, // keys starting with "sp_" are reserved
+})
+if errors.Is(err, shardpilot.ErrQueueFull) {
+    // Refused calls change nothing: the match is still open, call Finish again later.
+}
+```
+
 ```go
 // Typed verb for the backend-lane purchase event: builds the canonical
-// event (amount / currency / product required; sku, quantity optional) and
-// refuses on a client whose Source is not backend. EnqueuePurchase is the
-// queued form.
+// event (amount / currency / product required; transaction_id, sku, quantity,
+// store optional) and refuses on a client whose Source is not backend.
+// EnqueuePurchase is the queued form.
 err = client.TrackPurchase(ctx, shardpilot.Purchase{
-    EventID:  receiptID, // idempotency key: reuse it on a redelivery or retry
-    UserID:   userID,
-    Product:  "starter_pack",
-    Amount:   9.99,
-    Currency: "USD",
+    EventID:       receiptID, // idempotency key: reuse it on a redelivery or retry
+    UserID:        userID,
+    Product:       "starter_pack",
+    Amount:        9.99,
+    Currency:      "USD",
+    TransactionID: storeTxID,
+    Store:         "google_play",
 })
 ```
 
@@ -365,7 +414,9 @@ Facts that keep integrations correct:
   the batch is rejected.
 - **Event IDs and timestamps are stamped once at intake** (`Event.ID`
   auto-generated when empty), so a retried batch is de-duplicated by the
-  server instead of double-counted.
+  server instead of double-counted. A batch never carries one ID twice: a
+  repeat of an event the client still holds is answered as accepted, not sent,
+  and counted in `Stats.Duplicates`.
 - **A permanent (non-retryable 4xx) failure drops the whole batch** — e.g.
   one invalid event takes down its batch.
 - **Only queued publishes are retried.** The background flush worker retains
