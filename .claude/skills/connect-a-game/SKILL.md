@@ -88,7 +88,7 @@ keys and tokens. No property begins with `sp_`. A server token never goes into t
 
 ## 6. Check it
 
-Run the server with a test player who said yes. Do everything once: win a match, lose one, leave one, earn and spend, make a test purchase. Log what each call returns: the check sees names, not results. Stop the server with `client.Close`: what was left goes out then.
+Run the server with a test player who said yes. Do everything once: win a match, lose one, leave one, earn and spend, make a test purchase. Log what each call returns: the check sees names, not results. Stop the server with `gp.Close(ctx)`, give `ctx` a deadline and log the error: without one, all that was accepted has gone out.
 
 Now ask, and name in `none` what the game does not have (`progressions`, `tutorial`, `features`,
 `resources`, `ads`, `purchases`, `accounts`):

@@ -17,6 +17,9 @@
 - Optional typed `TransactionID` and `Store` fields on `shardpilot.Purchase`
   (written to `props.transaction_id` and `props.store` when set) and
   `Client.Source()` accessor.
+- A one-page skill for AI coding tools that connect a game
+  (`.claude/skills/connect-a-game/SKILL.md`): what every game sends, with the
+  calls, and the check that all of it has arrived.
 - A backend can forward a categorical observation with `FeedbackSender.Send`
   when its feedback endpoint and dedicated service key are enabled.
   See [Forward feedback from a trusted backend](./docs/feedback.md).
