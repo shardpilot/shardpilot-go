@@ -779,7 +779,9 @@ Pre-v1; the API is explicitly unstable.
 
 ## AI-assisted integration
 
-Integrating with an AI coding tool (Claude Code, Cursor, etc.)? This repo ships a machine-readable integration skill at [`.claude/skills/shardpilot-go-integration/SKILL.md`](.claude/skills/shardpilot-go-integration/SKILL.md) — a source-verified brief of the pinned install tag, credential handling, this SDK's server-side consent posture, crash reporting, and a verification checklist, written so AI-generated integrations stay contract-correct. Claude Code discovers it automatically; point other tools at that file. The planned developer docs site (`docs.shardpilot.com`, not yet live) will additionally publish an `llms.txt` family of machine-readable documentation indexes once it launches.
+Connecting a game with an AI coding tool (Claude Code, Cursor, etc.)? Point it at [`.claude/skills/connect-a-game/SKILL.md`](.claude/skills/connect-a-game/SKILL.md). It is one page: what every game sends, with the calls, and the check that all of it has arrived.
+
+For the details this repo ships a second, machine-readable integration skill at [`.claude/skills/shardpilot-go-integration/SKILL.md`](.claude/skills/shardpilot-go-integration/SKILL.md) — a source-verified brief of the pinned install tag, credential handling, this SDK's server-side consent posture, crash reporting, and a verification checklist, written so AI-generated integrations stay contract-correct. Claude Code discovers it automatically; point other tools at that file. The planned developer docs site (`docs.shardpilot.com`, not yet live) will additionally publish an `llms.txt` family of machine-readable documentation indexes once it launches.
 
 ## Related
 
