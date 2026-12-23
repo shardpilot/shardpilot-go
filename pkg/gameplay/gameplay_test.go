@@ -48,13 +48,16 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 type gameplayHarness struct {
-	t      *testing.T
-	clock  *fakeClock
-	core   *shardpilot.Client
-	gp     *gameplay.Client
-	mu     sync.Mutex
-	events []capturedWireEvent
-	gate   chan struct{}
+	t           *testing.T
+	clock       *fakeClock
+	core        *shardpilot.Client
+	gp          *gameplay.Client
+	batchSize   int
+	mu          sync.Mutex
+	events      []capturedWireEvent
+	gate        chan struct{}
+	reqHeld     chan struct{}
+	reqHeldOnce sync.Once
 }
 
 func newGameplayHarness(t *testing.T) *gameplayHarness {
@@ -66,11 +69,13 @@ func newGameplayHarnessWithBuffer(t *testing.T, batchSize, bufferSize int, gated
 	t.Helper()
 
 	h := &gameplayHarness{
-		t:     t,
-		clock: newFakeClock(time.Date(2026, time.June, 15, 12, 0, 0, 0, time.UTC)),
+		t:         t,
+		clock:     newFakeClock(time.Date(2026, time.June, 15, 12, 0, 0, 0, time.UTC)),
+		batchSize: batchSize,
 	}
 	if gated {
 		h.gate = make(chan struct{})
+		h.reqHeld = make(chan struct{})
 	}
 	releaseGate := func() {
 		h.mu.Lock()
@@ -83,15 +88,9 @@ func newGameplayHarnessWithBuffer(t *testing.T, batchSize, bufferSize int, gated
 	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h.mu.Lock()
-		g := h.gate
-		h.mu.Unlock()
-		if g != nil {
-			select {
-			case <-g:
-			case <-r.Context().Done():
-				return
-			}
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/events:batch" {
+			http.Error(w, "unexpected endpoint", http.StatusNotFound)
+			return
 		}
 		var reader io.Reader = r.Body
 		if r.Header.Get("Content-Encoding") == "gzip" {
@@ -115,6 +114,25 @@ func newGameplayHarnessWithBuffer(t *testing.T, batchSize, bufferSize int, gated
 			http.Error(w, "decode failed", http.StatusBadRequest)
 			return
 		}
+		if len(batch.Events) == 0 {
+			http.Error(w, "empty batch", http.StatusBadRequest)
+			return
+		}
+
+		h.mu.Lock()
+		g := h.gate
+		h.mu.Unlock()
+		if g != nil {
+			// Signal only after the batch request has been received, decoded,
+			// and validated so callers prove the worker is genuinely held here.
+			h.reqHeldOnce.Do(func() { close(h.reqHeld) })
+			select {
+			case <-g:
+			case <-r.Context().Done():
+				return
+			}
+		}
+
 		h.mu.Lock()
 		h.events = append(h.events, batch.Events...)
 		h.mu.Unlock()
@@ -576,6 +594,25 @@ func (h *gameplayHarness) openGate() {
 
 func (h *gameplayHarness) fillQueue(t *testing.T) {
 	t.Helper()
+	if h.reqHeld == nil {
+		t.Fatal("fillQueue requires a gated harness")
+	}
+	// Enqueue one full batch so the background worker dispatches immediately
+	// and parks inside the gated HTTP handler, then wait for its verified
+	// request-held signal instead of sleeping.
+	for i := 0; i < h.batchSize; i++ {
+		if err := h.core.Enqueue(shardpilot.Event{
+			Name:   "filler_event",
+			UserID: "filler",
+		}); err != nil {
+			t.Fatalf("fillQueue trigger batch (%d/%d): %v", i+1, h.batchSize, err)
+		}
+	}
+	select {
+	case <-h.reqHeld:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for worker request to hold in gated HTTP handler")
+	}
 	for i := 0; i < 64; i++ {
 		err := h.core.Enqueue(shardpilot.Event{
 			Name:   "filler_event",
@@ -586,11 +623,6 @@ func (h *gameplayHarness) fillQueue(t *testing.T) {
 		}
 		if err != nil {
 			t.Fatalf("fillQueue unexpected error: %v", err)
-		}
-		// Give the background worker a moment after event 1 to park inside the
-		// gated HTTP request so subsequent enqueues fill the ring buffer.
-		if i == 0 {
-			time.Sleep(15 * time.Millisecond)
 		}
 	}
 	t.Fatal("failed to fill bounded queue")
@@ -666,14 +698,21 @@ func TestQueueFullStartProgressionWorksAndDrainsStartBeforeEnd(t *testing.T) {
 	}
 
 	// Advance clock, release the gate and free queue room, then finish: start
-	// must go out before end.
+	// must go out before end (whether drained automatically or on Finish).
 	h.clock.Advance(1000 * time.Millisecond)
 	h.openGate()
-	_ = h.flushAndDrain()
+	firstBatch := h.flushAndDrain()
 	if err := p.Finish(gameplay.ResultSuccess, nil); err != nil {
 		t.Fatalf("Finish once room opened: %v", err)
 	}
-	evs := h.flushAndDrain()
+	secondBatch := h.flushAndDrain()
+	var evs []capturedWireEvent
+	for _, ev := range append(firstBatch, secondBatch...) {
+		if ev.EventName == "filler_event" {
+			continue
+		}
+		evs = append(evs, ev)
+	}
 	if len(evs) != 2 {
 		t.Fatalf("expected [progression_start, progression_end], got %d events: %+v", len(evs), evs)
 	}
@@ -861,5 +900,108 @@ func TestConsentFloorUnknownMapsToConsentPending(t *testing.T) {
 	gp := gameplay.New(core)
 	if err := gp.Earn("player_floor", "gems", 5, "daily_bonus", nil); gameplay.ErrorCode(err) != "consent_pending" {
 		t.Fatalf("Earn under undecided ConsentFloor = %v (code %q), want consent_pending", err, gameplay.ErrorCode(err))
+	}
+}
+
+func TestDeferredStartInvalidatedByConsentWithdrawalBeforeRegrant(t *testing.T) {
+	t.Parallel()
+	h := newGameplayHarnessWithBuffer(t, 1, 2, true)
+	h.fillQueue(t)
+
+	p := h.gp.StartProgression("player_withdraw", "match", "arena_w", nil)
+	if !p.Valid() || p.Err() != nil {
+		t.Fatalf("StartProgression on full queue: valid=%v err=%v", p.Valid(), p.Err())
+	}
+
+	// Withdraw consent and re-grant before any other gameplay call.
+	h.core.SetConsent(false)
+	h.core.SetConsent(true)
+
+	h.openGate()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := h.gp.Flush(ctx); err != nil {
+		t.Fatalf("gp.Flush: %v", err)
+	}
+	for _, ev := range h.flushAndDrain() {
+		if ev.EventName == "progression_start" && ev.Props["progression_id"] == p.ID() {
+			t.Fatalf("pre-withdrawal deferred progression_start must not be delivered after re-grant: %+v", ev)
+		}
+	}
+
+	// The pre-withdrawal handle itself stays permanently invalidated even after re-grant.
+	if err := p.Finish(gameplay.ResultSuccess, nil); gameplay.ErrorCode(err) != "consent_denied" {
+		t.Fatalf("Finish on pre-withdrawal handle after re-grant = %v (code %q), want consent_denied", err, gameplay.ErrorCode(err))
+	}
+	if err := p.Reopen(); gameplay.ErrorCode(err) != "consent_denied" {
+		t.Fatalf("Reopen on pre-withdrawal handle after re-grant = %v (code %q), want consent_denied", err, gameplay.ErrorCode(err))
+	}
+}
+
+func TestDeferredStartDrainsAutomaticallyWhenCoreRoomOpens(t *testing.T) {
+	t.Parallel()
+	h := newGameplayHarnessWithBuffer(t, 1, 2, true)
+	h.fillQueue(t)
+
+	p := h.gp.StartProgression("player_auto", "match", "arena_auto", nil)
+	if !p.Valid() || p.Err() != nil {
+		t.Fatalf("StartProgression on full queue: valid=%v err=%v", p.Valid(), p.Err())
+	}
+
+	// Free queue capacity through core alone — no subsequent gameplay call or gp.Flush.
+	h.openGate()
+	deadline := time.Now().Add(2 * time.Second)
+	found := false
+	for !found && time.Now().Before(deadline) {
+		for _, ev := range h.flushAndDrain() {
+			if ev.EventName == "progression_start" && ev.Props["progression_id"] == p.ID() {
+				found = true
+				break
+			}
+		}
+		if !found {
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+	if !found {
+		t.Fatalf("deferred progression_start for %s was not automatically drained after core room opened", p.ID())
+	}
+}
+
+func TestStartBehindBacklogStillValidatesCoreEventID(t *testing.T) {
+	t.Parallel()
+	h := newGameplayHarnessWithBuffer(t, 1, 2, true)
+	h.fillQueue(t)
+
+	p1 := h.gp.StartProgression("player_b", "match", "arena_1", nil)
+	if !p1.Valid() {
+		t.Fatalf("first deferred start failed: %v", p1.Err())
+	}
+
+	// Second start behind an existing backlog must still undergo core validation.
+	p2 := h.gp.StartProgression("player_b", "match", "arena_2", &gameplay.StartOptions{
+		EventID: "not-a-uuid",
+	})
+	if p2.Valid() || !errors.Is(p2.Err(), shardpilot.ErrInvalidEventID) {
+		t.Fatalf("StartProgression behind backlog with invalid EventID: valid=%v err=%v, want ErrInvalidEventID", p2.Valid(), p2.Err())
+	}
+	if err := p2.Finish(gameplay.ResultSuccess, nil); !errors.Is(err, shardpilot.ErrInvalidEventID) {
+		t.Fatalf("Finish on refused handle = %v, want ErrInvalidEventID", err)
+	}
+
+	h.openGate()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := h.gp.Flush(ctx); err != nil {
+		t.Fatalf("gp.Flush: %v", err)
+	}
+	var nonFiller []capturedWireEvent
+	for _, ev := range h.flushAndDrain() {
+		if ev.EventName != "filler_event" {
+			nonFiller = append(nonFiller, ev)
+		}
+	}
+	if len(nonFiller) != 1 || nonFiller[0].EventName != "progression_start" || nonFiller[0].Props["progression_id"] != p1.ID() {
+		t.Fatalf("expected only p1 progression_start, got %+v", nonFiller)
 	}
 }

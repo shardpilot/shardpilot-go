@@ -105,13 +105,30 @@ type Progression struct {
 
 	anonymousID string
 	sessionID   string
+	denialEpoch uint64
 
-	mu           sync.Mutex
-	accumulated  time.Duration
-	segmentStart time.Duration
-	ended        bool
-	denied       bool
-	continues    int64
+	mu             sync.Mutex
+	accumulated    time.Duration
+	segmentStart   time.Duration
+	ended          bool
+	denied         bool
+	startFailedErr error
+	continues      int64
+}
+
+func (p *Progression) markStartFailed(err error) {
+	if p == nil || err == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if errors.Is(err, shardpilot.ErrConsentDenied) {
+		p.denied = true
+		return
+	}
+	if p.startFailedErr == nil {
+		p.startFailedErr = err
+	}
 }
 
 func refusedProgression(err error) *Progression {
@@ -279,6 +296,7 @@ func (c *Client) StartProgression(player, kind, name string, opts *StartOptions)
 	}
 
 	trimmedPlayer := strings.TrimSpace(player)
+	denialEpoch := c.core.ConsentDenialEpoch()
 	p := &Progression{
 		client:       c,
 		player:       trimmedPlayer,
@@ -291,6 +309,7 @@ func (c *Client) StartProgression(player, kind, name string, opts *StartOptions)
 		parentID:     parentID,
 		anonymousID:  strings.TrimSpace(cfg.AnonymousID),
 		sessionID:    strings.TrimSpace(cfg.SessionID),
+		denialEpoch:  denialEpoch,
 		segmentStart: c.activeNow(),
 	}
 	if cfg.Index != nil {
@@ -316,7 +335,7 @@ func (c *Client) StartProgression(player, kind, name string, opts *StartOptions)
 		SessionSequence: cfg.SessionSequence,
 		Props:           props,
 	}
-	if err := c.enqueueOrDeferStart(p, startEvent); err != nil {
+	if err := c.enqueueOrDeferStart(p, startEvent, denialEpoch); err != nil {
 		return refusedProgression(err)
 	}
 
@@ -378,6 +397,7 @@ func (c *Client) RestoreProgression(player, id, kind, name string, opts *Restore
 		parentID:     parentID,
 		anonymousID:  strings.TrimSpace(cfg.AnonymousID),
 		sessionID:    strings.TrimSpace(cfg.SessionID),
+		denialEpoch:  c.core.ConsentDenialEpoch(),
 		accumulated:  time.Duration(cfg.ElapsedMS) * time.Millisecond,
 		segmentStart: c.activeNow(),
 	}
@@ -427,11 +447,19 @@ func (p *Progression) Finish(result Result, opts *FinishOptions) error {
 		return err
 	}
 
+	// Drain any pending start events before taking p.mu so lock ordering stays
+	// strictly p.mu -> c.pendingMu and any terminal start failure propagates to p.
+	p.client.drainPendingStarts()
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.denied {
+	if p.denied || p.client.core.ConsentDenialEpoch() != p.denialEpoch {
+		p.denied = true
 		return shardpilot.ErrConsentDenied
+	}
+	if p.startFailedErr != nil {
+		return p.startFailedErr
 	}
 	if p.ended {
 		return ErrAlreadyEnded
@@ -471,11 +499,9 @@ func (p *Progression) Finish(result Result, opts *FinishOptions) error {
 	}
 	delete(props, "late")
 
-	// Ensure this progression's start event (if previously deferred when the
-	// queue was full) is enqueued before progression_end. If the queue is still
-	// full, refuse with ErrQueueFull and leave the progression open with its
-	// clock running so the caller can retry Finish once room opens.
-	p.client.drainPendingStarts()
+	// If this progression's start event is still waiting behind a full queue,
+	// refuse Finish with ErrQueueFull and leave the progression open with its
+	// clock running so the caller can retry once room opens.
 	if p.client.hasPendingStartFor(p) {
 		return shardpilot.ErrQueueFull
 	}
@@ -521,8 +547,12 @@ func (p *Progression) Reopen() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.denied {
+	if p.denied || p.client.core.ConsentDenialEpoch() != p.denialEpoch {
+		p.denied = true
 		return shardpilot.ErrConsentDenied
+	}
+	if p.startFailedErr != nil {
+		return p.startFailedErr
 	}
 	if !p.ended {
 		return ErrNotEnded

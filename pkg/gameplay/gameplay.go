@@ -47,8 +47,14 @@ func WithClock(now func() time.Time) ClientOption {
 }
 
 type pendingStart struct {
-	prog  *Progression
-	event shardpilot.Event
+	prog        *Progression
+	event       shardpilot.Event
+	denialEpoch uint64
+}
+
+type failedStart struct {
+	prog *Progression
+	err  error
 }
 
 // Client wraps a core shardpilot.Client (configured with SourceBackend) to emit
@@ -63,8 +69,11 @@ type Client struct {
 
 	closing atomic.Bool
 
-	pendingMu     sync.Mutex
-	pendingStarts []*pendingStart
+	pendingMu      sync.Mutex
+	pendingStarts  []*pendingStart
+	drainerRunning bool
+	drainerStop    chan struct{}
+	drainerDone    chan struct{}
 }
 
 // New constructs an optional Gameplay Layer client around an existing core
@@ -129,7 +138,27 @@ func (c *Client) Close(ctx context.Context) error {
 	if c == nil || c.core == nil {
 		return ErrClientNotInitialized
 	}
+	c.pendingMu.Lock()
 	c.closing.Store(true)
+	stopCh := c.drainerStop
+	doneCh := c.drainerDone
+	if stopCh != nil {
+		c.drainerStop = nil
+		close(stopCh)
+	}
+	c.pendingMu.Unlock()
+
+	if doneCh != nil {
+		if ctx != nil {
+			select {
+			case <-doneCh:
+			case <-ctx.Done():
+			}
+		} else {
+			<-doneCh
+		}
+	}
+
 	var drainErr error
 	if c.hasPendingStarts() {
 		drainErr = c.drainAllPending(ctx)
@@ -180,6 +209,67 @@ func (c *Client) drainAllPending(ctx context.Context) error {
 	}
 }
 
+func notifyFailedStarts(failed []failedStart) {
+	for _, f := range failed {
+		if f.prog != nil {
+			f.prog.markStartFailed(f.err)
+		}
+	}
+}
+
+func (c *Client) ensureDrainerLocked() {
+	if c.drainerRunning || c.closing.Load() {
+		return
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	c.drainerRunning = true
+	c.drainerStop = stop
+	c.drainerDone = done
+	go c.runPendingDrainer(stop, done)
+}
+
+func (c *Client) runPendingDrainer(stop, done chan struct{}) {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stop:
+			c.pendingMu.Lock()
+			c.drainerRunning = false
+			if c.drainerDone == done {
+				c.drainerDone = nil
+			}
+			close(done)
+			c.pendingMu.Unlock()
+			return
+		case <-ticker.C:
+			c.pendingMu.Lock()
+			var failed []failedStart
+			if !c.closing.Load() && len(c.pendingStarts) > 0 {
+				_, failed = c.drainPendingStartsLocked()
+			}
+			shouldExit := c.closing.Load() || len(c.pendingStarts) == 0
+			if shouldExit {
+				c.drainerRunning = false
+				if c.drainerStop == stop {
+					c.drainerStop = nil
+				}
+				if c.drainerDone == done {
+					c.drainerDone = nil
+				}
+				close(done)
+			}
+			c.pendingMu.Unlock()
+			notifyFailedStarts(failed)
+			if shouldExit {
+				return
+			}
+		}
+	}
+}
+
 // drainPendingStarts attempts to enqueue waiting progression_start events in
 // FIFO order, stopping at the first ErrQueueFull. It reports whether at least
 // one entry was removed from the waiting list.
@@ -188,17 +278,27 @@ func (c *Client) drainPendingStarts() bool {
 		return false
 	}
 	c.pendingMu.Lock()
-	defer c.pendingMu.Unlock()
-	return c.drainPendingStartsLocked()
+	progressed, failed := c.drainPendingStartsLocked()
+	c.pendingMu.Unlock()
+	notifyFailedStarts(failed)
+	return progressed
 }
 
-func (c *Client) drainPendingStartsLocked() bool {
+func (c *Client) drainPendingStartsLocked() (bool, []failedStart) {
 	if len(c.pendingStarts) == 0 {
-		return false
+		return false, nil
 	}
 	progressed := false
+	var failed []failedStart
 	for len(c.pendingStarts) > 0 {
 		entry := c.pendingStarts[0]
+		if c.core.ConsentDenialEpoch() != entry.denialEpoch {
+			c.pendingStarts[0] = nil
+			c.pendingStarts = c.pendingStarts[1:]
+			progressed = true
+			failed = append(failed, failedStart{prog: entry.prog, err: shardpilot.ErrConsentDenied})
+			continue
+		}
 		err := c.core.Enqueue(entry.event)
 		if errors.Is(err, shardpilot.ErrQueueFull) {
 			break
@@ -206,11 +306,14 @@ func (c *Client) drainPendingStartsLocked() bool {
 		c.pendingStarts[0] = nil
 		c.pendingStarts = c.pendingStarts[1:]
 		progressed = true
+		if err != nil {
+			failed = append(failed, failedStart{prog: entry.prog, err: err})
+		}
 	}
 	if len(c.pendingStarts) == 0 {
 		c.pendingStarts = nil
 	}
-	return progressed
+	return progressed, failed
 }
 
 func (c *Client) hasPendingStarts() bool {
@@ -236,27 +339,61 @@ func (c *Client) hasPendingStartFor(p *Progression) bool {
 	return false
 }
 
-func (c *Client) enqueueOrDeferStart(p *Progression, event shardpilot.Event) error {
+func (c *Client) enqueueOrDeferStart(p *Progression, event shardpilot.Event, denialEpoch uint64) error {
 	c.pendingMu.Lock()
-	defer c.pendingMu.Unlock()
-
-	c.drainPendingStartsLocked()
+	_, failed := c.drainPendingStartsLocked()
+	if c.closing.Load() {
+		c.pendingMu.Unlock()
+		notifyFailedStarts(failed)
+		return shardpilot.ErrClosed
+	}
 	if len(c.pendingStarts) > 0 {
 		if event.Timestamp.IsZero() {
 			event.Timestamp = c.nowUTC()
 		}
-		c.pendingStarts = append(c.pendingStarts, &pendingStart{prog: p, event: event})
+		if err := c.core.ValidateEvent(event); err != nil {
+			c.pendingMu.Unlock()
+			notifyFailedStarts(failed)
+			return err
+		}
+		if c.core.ConsentDenialEpoch() != denialEpoch {
+			c.pendingMu.Unlock()
+			notifyFailedStarts(failed)
+			return shardpilot.ErrConsentDenied
+		}
+		c.pendingStarts = append(c.pendingStarts, &pendingStart{
+			prog:        p,
+			event:       event,
+			denialEpoch: denialEpoch,
+		})
+		c.ensureDrainerLocked()
+		c.pendingMu.Unlock()
+		notifyFailedStarts(failed)
 		return nil
 	}
 
 	err := c.core.Enqueue(event)
 	if errors.Is(err, shardpilot.ErrQueueFull) {
+		if c.core.ConsentDenialEpoch() != denialEpoch {
+			c.pendingMu.Unlock()
+			notifyFailedStarts(failed)
+			return shardpilot.ErrConsentDenied
+		}
 		if event.Timestamp.IsZero() {
 			event.Timestamp = c.nowUTC()
 		}
-		c.pendingStarts = append(c.pendingStarts, &pendingStart{prog: p, event: event})
+		c.pendingStarts = append(c.pendingStarts, &pendingStart{
+			prog:        p,
+			event:       event,
+			denialEpoch: denialEpoch,
+		})
+		c.ensureDrainerLocked()
+		c.pendingMu.Unlock()
+		notifyFailedStarts(failed)
 		return nil
 	}
+	c.pendingMu.Unlock()
+	notifyFailedStarts(failed)
 	return err
 }
 

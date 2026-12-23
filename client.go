@@ -906,6 +906,57 @@ func (c *Client) Source() Source {
 	return c.cfg.Source
 }
 
+// ConsentDenialEpoch returns the monotonic counter incremented whenever
+// analytics consent is withdrawn, or 0 on a nil client.
+func (c *Client) ConsentDenialEpoch() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.consentEpoch.Load()
+}
+
+// ValidateEvent runs the local lifecycle, consent, field, and wire-size checks
+// that Enqueue applies at admission without enqueuing the event. Valid events
+// leave delivery counters untouched; refused events record the same refusal as
+// Enqueue.
+func (c *Client) ValidateEvent(event Event) error {
+	if c == nil {
+		return ErrNotInitialized
+	}
+	staged, stageErr := c.stageEvent(event)
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+
+	if c.closed.Load() {
+		return ErrClosed
+	}
+	if c.consentDenied() {
+		c.stats.dropped.Add(1)
+		return ErrConsentDenied
+	}
+	if c.consentFloorEnabled() && c.consentUndecided() {
+		c.stats.dropped.Add(1)
+		return ErrConsentUnknown
+	}
+	if c.consentFloorEnabled() && c.consentFloorActorMismatch(event) {
+		c.stats.dropped.Add(1)
+		return ErrConsentActorMismatch
+	}
+	if err := c.validateHostEventName(event.Name); err != nil {
+		return err
+	}
+	if _, err := c.validateHostEventID(event.ID); err != nil {
+		return err
+	}
+	if err := c.validateHostSchemaVersion(staged.SchemaVersion); err != nil {
+		return err
+	}
+	if errors.Is(stageErr, ErrEventTooLarge) {
+		return c.refuseOversizeEvent()
+	}
+	return stageErr
+}
+
 func (c *Client) run() {
 	defer close(c.workerDone)
 
