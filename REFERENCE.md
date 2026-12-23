@@ -252,7 +252,7 @@ For Go services you can capture panics automatically instead of building `Event`
 client, err := crash.NewClient(crash.ClientOptions{
     CrashURL:  os.Getenv("SHARDPILOT_CRASH_URL"),
     CrashKey:  os.Getenv("SHARDPILOT_CRASH_KEY"),
-    App:       crash.AppInfo{Key: "fortress-fury", Version: "1.4.0"},
+    App:       crash.AppInfo{Key: "demo-game", Version: "1.4.0"},
     CrashComponent: "main-server", // which component this crash came from
 })
 

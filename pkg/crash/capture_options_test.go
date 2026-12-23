@@ -84,7 +84,7 @@ func TestRecoverDebugIDFillAttachesSelfModule(t *testing.T) {
 	client, err := crash.NewClient(crash.ClientOptions{
 		CrashURL:           server.URL,
 		CrashKey:           "workspace-api-key-test",
-		App:                crash.AppInfo{Key: "fortress-fury"},
+		App:                crash.AppInfo{Key: "demo-game"},
 		CrashComponent:     "main-server",
 		Logger:             testLogger{t},
 		DebugIDFillEnabled: true,
@@ -131,7 +131,7 @@ func TestRecoverAllGoroutineCaptureAddsParkedGoroutines(t *testing.T) {
 	client, err := crash.NewClient(crash.ClientOptions{
 		CrashURL:                   server.URL,
 		CrashKey:                   "workspace-api-key-test",
-		App:                        crash.AppInfo{Key: "fortress-fury"},
+		App:                        crash.AppInfo{Key: "demo-game"},
 		CrashComponent:             "main-server",
 		Logger:                     testLogger{t},
 		AllGoroutineCaptureEnabled: true,
@@ -187,7 +187,7 @@ func TestRecoverAllGoroutineCaptureRespectsEventCaps(t *testing.T) {
 	client, err := crash.NewClient(crash.ClientOptions{
 		CrashURL:                   server.URL,
 		CrashKey:                   "workspace-api-key-test",
-		App:                        crash.AppInfo{Key: "fortress-fury"},
+		App:                        crash.AppInfo{Key: "demo-game"},
 		Logger:                     testLogger{t},
 		AllGoroutineCaptureEnabled: true,
 	})
