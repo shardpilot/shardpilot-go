@@ -16,8 +16,8 @@ const purchaseEventName = "purchase"
 // real-money purchase reported by a backend after receipt or store
 // validation. TrackPurchase and EnqueuePurchase build the canonical
 // `purchase` event from it. That event's schema pins source to "backend" and
-// requires props.amount, props.currency and props.product; sku and quantity
-// are optional.
+// requires props.amount, props.currency and props.product; transaction_id,
+// sku, quantity and store are optional.
 //
 // The verb does not relax the backend pin. A client configured with any
 // other Source is refused with ErrBackendSourceRequired rather than having
@@ -55,11 +55,17 @@ type Purchase struct {
 	// validation.
 	Currency string
 
+	// TransactionID is the store or payment-provider transaction identifier
+	// (optional; recommended so store refunds match the original sale).
+	TransactionID string
 	// SKU is the store-specific stock-keeping unit (optional).
 	SKU string
 	// Quantity is the number of units bought (optional). Zero is treated as
 	// unset and omitted from the wire rather than sent as 0.
 	Quantity int
+	// Store identifies the store that processed the purchase, for example
+	// "google_play", "app_store", or "steam" (optional).
+	Store string
 
 	// Timestamp is the event time; zero means the client clock at the call,
 	// exactly as for Event.Timestamp.
@@ -94,18 +100,24 @@ func (c *Client) buildPurchaseEvent(purchase Purchase) (Event, error) {
 		return Event{}, fmt.Errorf("%w: amount must be a finite number", ErrInvalidPurchase)
 	}
 
-	props := make(map[string]any, len(purchase.Props)+5)
+	props := make(map[string]any, len(purchase.Props)+7)
 	for key, value := range purchase.Props {
 		props[key] = value
 	}
 	props["amount"] = purchase.Amount
 	props["currency"] = currency
 	props["product"] = product
+	if txID := strings.TrimSpace(purchase.TransactionID); txID != "" {
+		props["transaction_id"] = txID
+	}
 	if sku := strings.TrimSpace(purchase.SKU); sku != "" {
 		props["sku"] = sku
 	}
 	if purchase.Quantity != 0 {
 		props["quantity"] = purchase.Quantity
+	}
+	if store := strings.TrimSpace(purchase.Store); store != "" {
+		props["store"] = store
 	}
 
 	return Event{

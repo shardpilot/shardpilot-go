@@ -8,7 +8,7 @@ For installation and the first event, start with the [quickstart](README.md).
 
 Real, tested, working code — **early alpha**. The API is pre-v1 and may change before v1.
 
-- Two supported import paths: the root `shardpilot` package (analytics) and `pkg/crash` (crash reporting).
+- Supported import paths: the root `shardpilot` package (analytics), `pkg/gameplay` (optional Gameplay Layer for game servers), and `pkg/crash` (crash reporting).
 - Module `go` directive is **1.25** (the source-compatibility baseline for SDK consumers). CI verifies both Go 1.25.x and the current toolchain (1.27.x).
 - `IngestURL` (and, for crash reporting, the `pkg/crash` base URL) is the base URL of the ShardPilot ingest deployment you were given, or of a local stack you run yourself. The SDK does not discover endpoints.
 
@@ -37,6 +37,7 @@ labelled absent, zero, positive, invalid and ignored-header replay controls.
 - Remote config client (`FetchRemoteConfig` + never-fail typed getters): explicit config fetches with ETag revalidation over a durable last-known-good cache. Requests omit the client-ID path segment unless consent is granted; startup cache restoration uses the matching consent scope. See "Remote config" below.
 - Opt-in bounded disk spool (`Config.SpoolDir`): worker batches that fail retriably survive restarts as byte-identical envelope records (best-effort server deduplication by `event_id`; the failed batch retains its built wire bytes, so an in-process retry resends the exact encoding the failure spooled even when the caller mutates nested `Props`/`Context` values after handoff — one encoding per `event_id` for wire, disk, and retry) and resend before fresh events, bounded by count/byte caps (oldest dropped) and a seven-day local intake-age cap plus a 15-minute window after ambiguous delivery, with a dead-letter callback for every drop. A resent chunk settles by the response's **per-event verdicts**: only confirmed deliveries count as resent, while a per-event `rejected` or consent-suppressed outcome dead-letters with the matching class (a `202` is not delivery confirmation per event). Disk participation is strictly consent-grant-gated; see "Privacy & consent".
 - Opt-in `LoadOrCreateAnonymousID(path)` helper for a persisted UUIDv7 anonymous identifier.
+- Optional Gameplay Layer (`pkg/gameplay`): per-player stateful `Progression` handles (`StartProgression`, `RestoreProgression`, `Finish`, `Reopen`, `ID`, `ElapsedMS`) and immediate server-authoritative resource calls (`Earn`, `Spend`), verified against `conformance/gameplay-v1.json`.
 - Crash reporting (`pkg/crash`): sends the canonical crash wire schema to `POST {base}/api/v1/crashes/ingest`, with sanitized breadcrumbs, PII scrubbing, and fatal/non-fatal emit APIs.
 
 ## Installation
@@ -135,12 +136,14 @@ defer client.Close(context.Background())
 // verb builds it for you and refuses a purchase that is missing a required
 // field, or a client whose Source is not backend.
 err = client.TrackPurchase(context.Background(), shardpilot.Purchase{
-    EventID:  "2dfb9dbf-b7fa-5dd1-a311-aa0616c0bd9f", // idempotency key: a retry of the same purchase reuses it
-    UserID:   "user-1042",
-    Product:  "starter_pack",
-    Amount:   9.99,
-    Currency: "USD",
-    Quantity: 1,
+    EventID:       "2dfb9dbf-b7fa-5dd1-a311-aa0616c0bd9f", // idempotency key: a retry of the same purchase reuses it
+    UserID:        "user-1042",
+    Product:       "starter_pack",
+    Amount:        9.99,
+    Currency:      "USD",
+    TransactionID: "GPA.1234-5678-9012-34567", // optional store transaction id for refund matching
+    Quantity:      1,
+    Store:         "google_play",
 })
 
 // economy_tx is the other backend-lane event: one in-game currency ledger
@@ -351,6 +354,24 @@ A raw **account** id is deliberately not part of this struct. Crash ingest authe
 `ClientOptions.AnonymousID`/`SessionID` set a client-wide default stamped on every event that does not set its own (per-event wins, like `CrashComponent`). **There is no default and no host-derived fallback**, and for most Go services you should leave the client-wide value unset: one backend process serves many players, so a process-wide identity would attribute every server crash to a single synthetic actor. Set the per-event field from the request being served instead — or set the client-wide value only where the process genuinely represents one subject (a CLI tool, an agent, a single-tenant job).
 
 A malformed value (free-form text, an email, an IP, a JWT, a raw `user_`/`player_`/`device_`-prefixed id, or anything over 512 bytes) **drops the field, never the report** — a crash is worth more than a correlation key.
+
+## Gameplay layer
+
+Import `github.com/shardpilot/shardpilot-go/pkg/gameplay` to wrap an initialized `*shardpilot.Client` configured with `Source: shardpilot.SourceBackend` (`gp := gameplay.New(client)`). Every call takes the player identifier as its first argument and callers own the returned `*gameplay.Progression` handles (for example, eight handles for an eight-player match). Calls on a client with any other `Source` return `shardpilot.ErrBackendSourceRequired`. The core `shardpilot` package carries no game-specific APIs.
+
+- **Progressions (`progression_start` / `progression_end`, `schema_version: 2`):**
+  - `gp.StartProgression(player, kind, name, opts)` opens a progression and enqueues `progression_start` v2. `kind` must match `^[a-z_]{1,40}$` (lowercase ASCII letters and underscores only; digits are refused with `invalid_kind`). Optional `name` and `mode` allow 1..128 characters; optional `Index` (`0..4294967295`), `Attempt` (`1..4294967295`), `UUID` (non-nil RFC UUID; auto-generated UUIDv7 when omitted), `Parent` / `ParentID` (non-nil RFC UUID), and `Props`.
+  - `StartProgression` and `RestoreProgression` **never return `nil`**. On refusal, the returned `*gameplay.Progression` reports `Valid() == false`, exposes the reason via `Err()` (`gameplay.ErrorCode(err)`), returns `""` from `ID()` and `0` from `ElapsedMS()`, and refuses `Finish`/`Reopen` with the same error.
+  - `p.Finish(result, opts)` is the single terminal call; `result` has no default and must be one of `ResultSuccess` (`"success"`), `ResultFailure` (`"failure"`), `ResultDraw` (`"draw"`), `ResultAbandoned` (`"abandoned"`), or `ResultEnded` (`"ended"`). All typed start fields are repeated on `progression_end`; start custom props are not repeated. `Finish` freezes `ElapsedMS()`. A second `Finish` without `Reopen` returns `ErrAlreadyEnded` (`already_ended`).
+  - `p.Reopen()` resumes a finished progression for a continue within the same attempt, increments `continues`, and restarts active timing without counting the interval spent closed. Calling `Reopen` on an open handle returns `ErrNotEnded` (`not_ended`). Subsequent `Finish` events include `continues`.
+  - `gp.RestoreProgression(player, id, kind, name, opts)` resumes a progression after a process restart with initial `ElapsedMS` and emits nothing. Dropping an open handle emits no end event.
+- **Resources (`economy_tx`, `schema_version: 2`):**
+  - `gp.Earn(player, resource, amount, reason, opts)` (`direction: "source"`) and `gp.Spend(player, resource, amount, reason, opts)` (`direction: "sink"`) emit immediately without aggregation and never include `count`.
+  - `amount` must be a whole number `>= 1` (anything else returns `ErrInvalidAmount` / `invalid_amount`).
+  - For reasons `match_reward` and `tower_upgrade`, a valid `Progression` or `ProgressionID` is required (missing or invalid returns `ErrInvalidProgression` / `invalid_progression`) and its UUID is populated in both `progression_id` and `match_id`. `shop_purchase` and all other reasons never carry `match_id` (carrying `progression_id` only when supplied).
+- **Custom properties & reserved prefix:** Typed contract keys always win over caller `Props`. Any caller custom property key starting with `sp_` is refused with `ErrReservedPropPrefix` (`reserved_prop_prefix`).
+- **Full queue & shutdown:** When the underlying client queue is full, `Finish` and resource calls return `shardpilot.ErrQueueFull` (`gameplay.ErrorCode(err) == "queue_full"`) without changing state — a progression refused on `Finish` stays open with its clock running so the caller can retry once room opens. On `StartProgression`, a full queue still returns a working `*gameplay.Progression` whose `progression_start` event waits and drains in FIFO order once room opens (always before its `progression_end`). `gp.Flush(ctx)` and `gp.Close(ctx)` drain accepted waiting starts and flush the underlying client for as long as `ctx`'s deadline allows rather than stopping after a fixed number of rounds.
+- **Conformance:** `go test -v -count=1 ./pkg/gameplay` executes the server scripts and validation checks in `conformance/gameplay-v1.json`.
 
 ## Wire contract
 

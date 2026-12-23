@@ -4,6 +4,16 @@
 
 ### Added
 
+- Optional Gameplay Layer package (`github.com/shardpilot/shardpilot-go/pkg/gameplay`)
+  for Go game servers (`SourceBackend`): per-player stateful `Progression` handles
+  (`StartProgression`, `RestoreProgression`, `Finish`, `Reopen`, `ID`,
+  `ElapsedMS`) emitting `progression_start` / `progression_end` v2, immediate
+  server-authoritative resource transactions (`Earn`, `Spend`) emitting
+  `economy_tx` v2, queue-full backpressure and deadline-bounded `Flush`/`Close`
+  draining, verified against `conformance/gameplay-v1.json`.
+- Optional typed `TransactionID` and `Store` fields on `shardpilot.Purchase`
+  (written to `props.transaction_id` and `props.store` when set) and
+  `Client.Source()` accessor.
 - A backend can forward a categorical observation with `FeedbackSender.Send`
   when its feedback endpoint and dedicated service key are enabled.
   See [Forward feedback from a trusted backend](./docs/feedback.md).

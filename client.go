@@ -897,6 +897,15 @@ func (c *Client) Snapshot() Stats {
 	return c.stats.snapshot()
 }
 
+// Source returns the configured event source (SourceClient, SourceServer, or
+// SourceBackend), or "" on a nil client.
+func (c *Client) Source() Source {
+	if c == nil {
+		return ""
+	}
+	return c.cfg.Source
+}
+
 func (c *Client) run() {
 	defer close(c.workerDone)
 
