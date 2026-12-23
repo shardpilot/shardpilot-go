@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -31,6 +34,44 @@ type fakeIngest struct {
 	mu       sync.Mutex
 	requests []time.Time
 	accepted []capturedWireEvent
+	held     map[int]*heldRequest
+	checked  int
+}
+
+// heldRequest is a request that the ingest keeps until the test lets it go.
+type heldRequest struct{ arrived, released chan struct{} }
+
+// hold makes the ingest keep its n-th request until release is called or the
+// request ends. The end of the test releases it too, also a failed one. Call it
+// after newVirtualClient: cleanups run in reverse order, and the client can only
+// close once the request is released.
+func (f *fakeIngest) hold(t *testing.T, n int) (request *heldRequest, release func()) {
+	t.Helper()
+	request = &heldRequest{arrived: make(chan struct{}), released: make(chan struct{})}
+	release = sync.OnceFunc(func() { close(request.released) })
+	t.Cleanup(release)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.held == nil {
+		f.held = map[int]*heldRequest{}
+	}
+	f.held[n] = request
+	return request, release
+}
+
+// requireHeld checks that the worker is inside the held request.
+func (f *fakeIngest) requireHeld(t *testing.T, request *heldRequest) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case <-request.arrived:
+	default:
+		t.Fatal("the worker never reached the held request")
+	}
+	f.checked++
+	if os.Getenv(heldFixtureFailureEnv) == fmt.Sprintf("%s#%d", t.Name(), f.checked) {
+		t.Fatal(heldFixtureFailure)
+	}
 }
 
 func (f *fakeIngest) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -44,7 +85,16 @@ func (f *fakeIngest) RoundTrip(r *http.Request) (*http.Response, error) {
 	f.mu.Lock()
 	f.requests = append(f.requests, time.Now())
 	n := len(f.requests)
+	held := f.held[n]
 	f.mu.Unlock()
+	if held != nil {
+		close(held.arrived)
+		select {
+		case <-held.released:
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	}
 	if f.reply != nil {
 		if response, err := f.reply(n, r); response != nil || err != nil {
 			return response, err
@@ -131,23 +181,7 @@ func newVirtualClient(t *testing.T, ingest *fakeIngest, batchSize, bufferSize in
 // behind it. The queue stays full until the returned function is called.
 func blockQueue(t *testing.T, gp *gameplay.Client, ingest *fakeIngest) (release func()) {
 	t.Helper()
-	gate := make(chan struct{})
-	held := make(chan struct{})
-	next := ingest.reply
-	ingest.reply = func(n int, r *http.Request) (*http.Response, error) {
-		if n == 1 {
-			close(held)
-			select {
-			case <-gate:
-			case <-r.Context().Done():
-				return nil, r.Context().Err()
-			}
-		}
-		if next != nil {
-			return next(n, r)
-		}
-		return nil, nil
-	}
+	first, release := ingest.hold(t, 1)
 	for filled := 0; ; filled++ {
 		err := gp.Core().Enqueue(shardpilot.Event{Name: "filler_event", UserID: "filler"})
 		synctest.Wait()
@@ -158,12 +192,42 @@ func blockQueue(t *testing.T, gp *gameplay.Client, ingest *fakeIngest) (release 
 			t.Fatalf("fill the queue: %v after %d events", err, filled)
 		}
 	}
-	select {
-	case <-held:
-	default:
-		t.Fatal("the worker never reached the held request")
+	ingest.requireHeld(t, first)
+	return release
+}
+
+const (
+	heldFixtureFailureEnv = "SHARDPILOT_TEST_FAIL_HELD_FIXTURE"
+	heldFixtureFailure    = "forced held-request assertion failure"
+)
+
+// A test that fails while a request is held must report its own failure and let
+// the other tests run. A request that stays blocked would end the whole package
+// instead, because the bubble panics.
+func TestFailedAssertionReleasesHeldRequests(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return sync.OnceFunc(func() { close(gate) })
+	for _, fixture := range []string{
+		"TestAWaitingStartComesBeforeItsOwnEvents#1",
+		"TestAWaitingStartComesBeforeItsOwnEvents#2",
+		"TestResourcesStayWithThePlayerAndSessionOfTheirCall#1",
+	} {
+		t.Run(fixture, func(t *testing.T) {
+			ctx, cancel := deadline(10 * time.Second)
+			defer cancel()
+			name, _, _ := strings.Cut(fixture, "#")
+			cmd := exec.CommandContext(ctx, executable, "-test.run=^"+name+"$", "-test.timeout=15s", "-test.v")
+			// A race in the child must not look like the forced failure.
+			cmd.Env = []string{heldFixtureFailureEnv + "=" + fixture, "GOMAXPROCS=2", "GORACE=halt_on_error=1"}
+			output, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(output), heldFixtureFailure) || strings.Contains(string(output), "panic:") {
+				t.Fatalf("want the forced failure alone, got %v\n%s", err, output)
+			}
+		})
+	}
 }
 
 func startWaiting(t *testing.T, gp *gameplay.Client, count int) []*gameplay.Progression {
@@ -537,14 +601,9 @@ func TestWaitingStartIsSentAsItWasCalled(t *testing.T) {
 // has room; other calls may use that room.
 func TestAWaitingStartComesBeforeItsOwnEvents(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		third := make(chan struct{})
-		ingest := &fakeIngest{reply: func(n int, _ *http.Request) (*http.Response, error) {
-			if n == 3 {
-				<-third
-			}
-			return nil, nil
-		}}
+		ingest := &fakeIngest{}
 		gp := newVirtualClient(t, ingest, 1, 2)
+		third, releaseThird := ingest.hold(t, 3)
 		restored := gp.RestoreProgression("player_a", "8c1f6b1e-0a7e-4d53-9d0e-3b1f2a6c7d01", "match", "arena", nil)
 		release := blockQueue(t, gp, ingest)
 		started := startWaiting(t, gp, 2)
@@ -563,7 +622,7 @@ func TestAWaitingStartComesBeforeItsOwnEvents(t *testing.T) {
 		// first waiting start, the second one stays open. It stops in the request
 		// of the second.
 		release()
-		synctest.Wait()
+		ingest.requireHeld(t, third)
 		own := &gameplay.ResourceOptions{Progression: started[1]}
 		for call, err := range map[string]error{
 			"Finish": started[1].Finish(gameplay.ResultSuccess, nil),
@@ -581,7 +640,7 @@ func TestAWaitingStartComesBeforeItsOwnEvents(t *testing.T) {
 			t.Fatalf("Finish of an earlier match while there is room: %v", err)
 		}
 
-		close(third)
+		releaseThird()
 		synctest.Wait()
 		complete := map[string]bool{}
 		for _, p := range started {
@@ -1040,15 +1099,9 @@ func TestResourcesStayWithThePlayerAndSessionOfTheirCall(t *testing.T) {
 		gp := newVirtualClient(t, ingest, 1, 20)
 		// The worker is held in its first request, so everything below is still
 		// unsent when the next player is named.
-		gate := make(chan struct{})
-		ingest.reply = func(n int, _ *http.Request) (*http.Response, error) {
-			if n == 1 {
-				<-gate
-			}
-			return nil, nil
-		}
+		first, release := ingest.hold(t, 1)
 		match := gp.StartProgression("player_1", "match", "arena", &gameplay.StartOptions{SessionID: "session_1"})
-		synctest.Wait()
+		ingest.requireHeld(t, first)
 		// The same match under another player, by its own handle and by a second one.
 		other := gp.RestoreProgression("player_3", match.ID(), "match", "arena", &gameplay.RestoreOptions{SessionID: "session_3"})
 		calls := []struct {
@@ -1073,7 +1126,7 @@ func TestResourcesStayWithThePlayerAndSessionOfTheirCall(t *testing.T) {
 		if err := match.Finish(gameplay.ResultSuccess, nil); err != nil {
 			t.Fatal(err)
 		}
-		close(gate)
+		release()
 		ctx, cancel := deadline(time.Minute)
 		defer cancel()
 		if err := gp.Close(ctx); err != nil {
