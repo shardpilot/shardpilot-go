@@ -1,10 +1,10 @@
 # Wire conformance
 
 `go test -v -count=1 -run '^TestConformance' .` verifies the complete public
-`shardpilot/developers` corpus at `91d5dcacd260e060b1b5fbe43ae252d814664ac4`.
+`shardpilot/developers` corpus at `0333eae2940c29e425a21733868052d778049ca7`.
 The unchanged 79-file `conformance/v1` tree lives in `testdata/conformance/v1`;
 `source.json` binds its metadata and corpus hashes. Corpus SHA-256:
-`cd3affb4c1732e18f83e069e7ad3ee7de6b21790e79b9e8e7fda92dd24fa483d`.
+`7b8a769f205f43a981afdd6962c857e3991edc986e8a6f93724473e11ae0a065`.
 The validator independently pins the decoded source commit and all three metadata
 hashes; rehashing altered metadata cannot authorize it. JSON formatting may vary.
 
