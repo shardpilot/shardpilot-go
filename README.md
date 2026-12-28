@@ -11,6 +11,9 @@ Use Go 1.25 or newer in a Go module. `v0.12.0` is the latest tag.
 go get github.com/shardpilot/shardpilot-go@v0.12.0
 ```
 
+An AI coding tool can connect your game for you: point it at
+[`.claude/skills/connect-a-game/SKILL.md`](.claude/skills/connect-a-game/SKILL.md).
+
 ## Send your first event
 
 1. Choose a test app and environment. In the tracking plan, register
@@ -148,7 +151,7 @@ See [Gameplay layer](REFERENCE.md#gameplay-layer) for the full contract.
 ## Experiments (dark, opt-in)
 
 See [experiment setup](REFERENCE.md#experiments-dark-opt-in) for assignment
-and exposure tracking.
+and exposure tracking, and the [experiment example helper boundary](examples/experiments/helper-boundary.md).
 
 ## More examples and reference
 
