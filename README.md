@@ -89,7 +89,7 @@ for the SDK's consent settings and withdrawal behavior.
 
 ## Check delivery end-to-end
 
-Open **Data → DebugView** in the same app and environment. Look for
+Open **Settings → Events → DebugView** in the same app and environment. Look for
 `server_action` with `action` set to `play` and check the event verdict.
 
 ## Batch verdicts
