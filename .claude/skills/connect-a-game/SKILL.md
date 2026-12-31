@@ -70,7 +70,7 @@ _ = client.Enqueue(shardpilot.Event{Name: "boss_met", UserID: playerID, Props: m
 - Send a tutorial step when the player has done it.
 - With a server: each type from one side only, and purchases from the server. Without one the person
   connects the store.
-- Call each where it happens, not in every frame. Earned and spent sums go out once a minute.
+- Call each where it happens, not in every frame. Every earn and spend is one event, sent at once.
 
 **Never send one of these under your own name** (`level_started`): replace it.
 
